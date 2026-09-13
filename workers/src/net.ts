@@ -33,7 +33,7 @@ const agent = new Agent({
 
 /**
  * Direct outbound fetch, no proxy. Use for our own services and for APIs that
- * do not care where the request comes from (Anthropic, Verifalia, Socrata).
+ * do not care where the request comes from (Anthropic, Apify, Socrata).
  *
  * Anything that must not look like a datacenter — Maps, SERP, crawls, LinkedIn
  * — goes through ProxyPool instead, never this.

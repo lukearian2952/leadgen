@@ -29,7 +29,7 @@
 // **A provider address does not bypass the gate.** Hunter returns its own
 // `verification.status` and its own confidence score, and neither is accepted
 // in place of ours: the address is added to the candidate set and verified
-// through Verifalia like any other. Hunter proposes, Verifalia disposes, and
+// through our verifier like any other. Hunter proposes, the verifier disposes, and
 // `email_status` keeps meaning exactly what it meant before — our verdict, not
 // a vendor's.
 //

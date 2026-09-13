@@ -5,8 +5,8 @@
 // worker fleet, or the export function.
 //
 // That is deliberate rather than lazy. Driving the real backend would start an
-// actual campaign on each run: residential proxy bytes, Verifalia credits
-// against a balance currently at 280, and rows in a production table. A smoke
+// actual campaign on each run: residential proxy bytes, paid verification
+// checks, and rows in a production table. A smoke
 // test that costs money is a smoke test nobody runs.
 //
 // What this therefore does *not* prove: that the pipeline works. That is what

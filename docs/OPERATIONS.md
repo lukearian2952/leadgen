@@ -27,16 +27,19 @@ the server; the next deploy silently reverts it.
 ### 1.1 Before you start
 
 ```bash
-# Verification credits. Without these NOTHING reaches Tier A — every candidate
-# parks unverified and the campaign looks like a dead niche.
-curl -s -u "$VERIFALIA_USERNAME:$VERIFALIA_PASSWORD" \
-  https://api.verifalia.com/v2.6/credits/balance
+# Verification allowance. Without it NOTHING reaches Tier A — every candidate
+# parks unverified and the campaign looks like a dead niche. Compare
+# current.monthlyUsageUsd with limits.maxMonthlyUsageUsd. The limit is
+# account-wide: anything else on this Apify account spends from it too.
+curl -s -H "Authorization: Bearer $APIFY_API_KEY" \
+  https://api.apify.com/v2/users/me/limits
 ```
 
-**Budget ~6 credits per named lead.** The pattern ladder verifies six candidate
-addresses per person. A 1,000-business run at a 25% naming rate is ~1,500
-credits. Check first — a run that exhausts credits partway produces rows that
-are indistinguishable from undeliverable ones at a glance, and that mistake has
+**Budget up to ~6 checks per named lead, ~0.11¢ each.** The pattern ladder
+verifies up to six candidate addresses per person. A 1,000-business run at a 25%
+naming rate is ~1,500 checks, about $1.65. Check first — a run that exhausts the
+allowance partway parks its remaining leads unverified, and a niche measured in
+that state looks undeliverable when it is only unmeasured. That mistake has
 already cost this project two reports.
 
 ```bash
@@ -163,8 +166,8 @@ dead letters and proxy traffic. **Four things it deliberately does not show,
 because a browser cannot reach them** — the page lists them with the command
 that does: queue depth (`graphile_worker` is not an exposed schema), worker
 health (`/healthz` is loopback-only), registry freshness (registry-db is not in
-Supabase), and the Verifalia balance (needs credentials a browser must not
-hold). Use §2.3 and §1.1 for those.
+Supabase), and the verification allowance (needs an Apify key a browser must
+not hold). Use §2.3 and §1.1 for those.
 
 **Dead-letter requeue is still not a button** (HANDOFF §7.5) — the ops page is
 read-only about dead letters and says so. Requeue from the fleet.
@@ -310,11 +313,15 @@ like it worked and produces nothing.
 
 | alert | means | do |
 |---|---|---|
-| **Verifalia is out of credits** (`verifalia_payment_required`) | HTTP 402. **There is no fallback** — port 25 is blocked upstream, so verify-svc cannot cover an outage | Top up, then re-run `enrich:lead` for affected leads. Everything since the alert is unverified, not undeliverable |
-| **Verifalia rejected our credentials** (`verifalia_unauthorized`) | HTTP 401 | Fix `VERIFALIA_USERNAME` / `VERIFALIA_PASSWORD`, re-run affected leads |
+| **The email verifier cannot run — Apify account is out of usage** (`verifier_payment_required`) | Apify answered HTTP 402: prepaid usage gone, or the monthly usage limit reached. **There is no fallback** — port 25 is blocked upstream, so verify-svc cannot cover an outage. Affected leads are parked `pending_verify`, not tiered | Raise the limit or top up, then re-run `enrich:lead` for affected leads. Everything since the alert is unverified, not undeliverable |
+| **The email verifier rejected our Apify credentials** (`verifier_unauthorized`) | HTTP 401/403 | Fix `APIFY_API_KEY`, re-run affected leads |
 | **Some leads were tiered without being verified** (`tiered_rows_unverified`) | Leads reached Tier A/B/C with **zero verification checks** — assumed, not judged | **The yield figures are not trustworthy.** Re-run `enrich:lead` for the campaign before exporting or quoting it |
 | **All verification IPs are cooling** (`verifier_all_ips_cooling`) | verify-svc's IPs are rate-limited by the far end | Wait. Repeated firing means the send reputation needs attention |
 | **No verifier is available** (`no_verifier_available`) | Nothing can verify at all | Nothing will reach Tier A until it is fixed. Stop and fix |
+
+`verifalia_payment_required` and `verifalia_unauthorized` are the names the first
+two had before Verifalia was replaced on 2026-09-13. Nothing raises them any
+more; one still open is old and can be acknowledged.
 
 `tiered_rows_unverified` is the one that was added last and the one that found
 the most. **10% of Tier C had never been verified**; re-running those rows
@@ -335,8 +342,8 @@ docker compose ps                                   # 13 up
 psql "$DATABASE_URL" -c "select count(*) from cron.job"          # 0
 psql "$DATABASE_URL" -c "select count(*) from dead_letter
   where requeued_at is null and resolution is null"              # outstanding only
-curl -s -u "$VERIFALIA_USERNAME:$VERIFALIA_PASSWORD" \
-  https://api.verifalia.com/v2.6/credits/balance
+curl -s -H "Authorization: Bearer $APIFY_API_KEY" \
+  https://api.apify.com/v2/users/me/limits          # verification allowance
 df -h /                                             # registry-db grows
 ```
 
@@ -357,7 +364,7 @@ with no indication.
 `scripts/weekly-report.ts` runs **Monday 08:00 UTC** and writes a dated markdown
 file to `docs/REPORTS/weekly/`. It reports inventory by niche, spend, campaign
 activity, fleet and queue health, registry coverage, outstanding dead letters,
-open alerts, and the Verifalia balance — and it flags anything that needs a
+open alerts, and the remaining Apify usage allowance — and it flags anything that needs a
 human.
 
 ```bash

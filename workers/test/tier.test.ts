@@ -1,84 +1,108 @@
 import { describe, it, expect } from 'vitest'
-import { assignTier, scoreCandidate, TIER_B_MIN_SCORE } from '../src/verify/types.js'
+import { assignTier, scoreCandidate, type TierInput } from '../src/verify/types.js'
 
-const base = { hasName: true, hasDomain: true, isCatchAll: false, score: 0 }
+/** A verified, deliverable address on an ordinary Google-hosted domain. */
+const base: TierInput = {
+  hasEmail: true,
+  hasDomain: true,
+  hasOwnerName: true,
+  status: 'safe',
+  isCatchAll: false,
+  microsoftHosted: false,
+  seenOnWebsite: false,
+}
 
 describe('assignTier', () => {
-  it('rejects anything with no name or no domain, whatever the verdict', () => {
-    expect(assignTier({ ...base, status: 'safe', hasName: false })).toBe('rejected')
-    expect(assignTier({ ...base, status: 'safe', hasDomain: false })).toBe('rejected')
+  it('sends anything with no address to Ass, whatever the verdict says', () => {
+    expect(assignTier({ ...base, hasEmail: false })).toBe('Ass')
+    expect(assignTier({ ...base, hasDomain: false })).toBe('Ass')
   })
 
-  it('gives Tier A only to a verified safe address on a non-catch-all domain', () => {
-    expect(assignTier({ ...base, status: 'safe' })).toBe('A')
-    // A "safe" verdict on a catch-all domain is meaningless — every address
-    // returns safe there. This is the trap v1 rejected outright and the reason
-    // Tier B exists instead.
-    expect(assignTier({ ...base, status: 'safe', isCatchAll: true, score: 100 })).toBe('B')
+  it('gives Gold to a verified address when we know whose it is', () => {
+    expect(assignTier(base)).toBe('Gold')
   })
 
-  it('gives Tier B to a well-corroborated catch-all candidate', () => {
-    expect(assignTier({ ...base, status: 'unknown', isCatchAll: true, score: TIER_B_MIN_SCORE }))
-      .toBe('B')
-    expect(assignTier({ ...base, status: 'risky', isCatchAll: true, score: 80 })).toBe('B')
+  it('gives Meh to the same address when nobody is named', () => {
+    expect(assignTier({ ...base, hasOwnerName: false })).toBe('Meh')
   })
 
-  it('drops a catch-all candidate below the score threshold to Tier C', () => {
-    expect(assignTier({ ...base, status: 'unknown', isCatchAll: true, score: TIER_B_MIN_SCORE - 1 }))
-      .toBe('C')
+  it('does not care whether the local part is a person or a role', () => {
+    // The tier is about evidence, not about the shape of the address. A
+    // published `info@` that verifies is a better contact than a guessed
+    // `john@` that merely did not get rejected.
+    expect(assignTier({ ...base, seenOnWebsite: true })).toBe('Gold')
   })
 
-  it('puts everything else with a name in Tier C', () => {
-    expect(assignTier({ ...base, status: 'unknown' })).toBe('C')
-    expect(assignTier({ ...base, status: 'risky' })).toBe('C')
-    expect(assignTier({ ...base, status: 'invalid' })).toBe('C')
+  describe('catch-all', () => {
+    it('is Risky no matter how good everything else looks', () => {
+      expect(assignTier({ ...base, isCatchAll: true })).toBe('Risky')
+      expect(assignTier({ ...base, isCatchAll: true, seenOnWebsite: true })).toBe('Risky')
+    })
+
+    it('beats the safe verdict, because the domain answers safe to everything', () => {
+      expect(assignTier({ ...base, status: 'safe', isCatchAll: true })).toBe('Risky')
+    })
+  })
+
+  describe('the Microsoft rule', () => {
+    // Exchange Online accepts every recipient at the edge and reports the
+    // failure by mail hours later, so "Deliverable" there is the server
+    // declining to object rather than confirming a mailbox exists.
+    it('demotes a deliverable Microsoft address that the site never published', () => {
+      expect(assignTier({ ...base, microsoftHosted: true, seenOnWebsite: false }))
+        .toBe('Risky')
+    })
+
+    it('allows Gold once the same address is found on the business website', () => {
+      expect(assignTier({ ...base, microsoftHosted: true, seenOnWebsite: true }))
+        .toBe('Gold')
+    })
+
+    it('allows Meh for a confirmed Microsoft address with no owner named', () => {
+      expect(assignTier({
+        ...base, microsoftHosted: true, seenOnWebsite: true, hasOwnerName: false,
+      })).toBe('Meh')
+    })
+
+    it('does not rescue an undeliverable address just because it was published', () => {
+      // The rule demotes; it must never promote.
+      expect(assignTier({
+        ...base, status: 'invalid', microsoftHosted: true, seenOnWebsite: true,
+      })).toBe('Ass')
+    })
+
+    it('leaves non-Microsoft domains alone when nothing was published', () => {
+      expect(assignTier({ ...base, microsoftHosted: false, seenOnWebsite: false }))
+        .toBe('Gold')
+    })
+  })
+
+  it('sends every non-deliverable verdict to Ass', () => {
+    expect(assignTier({ ...base, status: 'invalid' })).toBe('Ass')
+    expect(assignTier({ ...base, status: 'unknown' })).toBe('Ass')
+    // `risky` on its own — the verifier reached the mailbox and distrusted it.
+    expect(assignTier({ ...base, status: 'risky' })).toBe('Ass')
   })
 })
 
 describe('scoreCandidate', () => {
-  const none = {
-    nameFromRegistryOrLinkedIn: false,
-    nameFromSiteWithOwnerTitle: false,
-    patternMatchesKnownDomainPattern: false,
-    emailSeenOnSiteOrMailto: false,
-    linkedInProfileLinksToDomain: false,
-  }
-
-  it('scores each signal at its documented weight', () => {
-    expect(scoreCandidate({ ...none, nameFromRegistryOrLinkedIn: true })).toBe(40)
-    expect(scoreCandidate({ ...none, nameFromSiteWithOwnerTitle: true })).toBe(25)
-    expect(scoreCandidate({ ...none, patternMatchesKnownDomainPattern: true })).toBe(20)
-    expect(scoreCandidate({ ...none, emailSeenOnSiteOrMailto: true })).toBe(10)
-    expect(scoreCandidate({ ...none, linkedInProfileLinksToDomain: true })).toBe(10)
-    expect(scoreCandidate(none)).toBe(0)
-  })
-
-  // The combination that must clear Tier B: a registry-confirmed officer whose
-  // address matches a pattern already verified on that domain.
-  it('clears the Tier B threshold for a registry name plus a known pattern', () => {
-    const score = scoreCandidate({
-      ...none, nameFromRegistryOrLinkedIn: true, patternMatchesKnownDomainPattern: true,
-    })
-    expect(score).toBe(60)
-    expect(assignTier({ ...base, status: 'unknown', isCatchAll: true, score })).toBe('B')
-  })
-
-  // A site-scraped name alone is not enough — deliberately, because that is the
-  // weakest source and the one v1 relied on exclusively.
-  it('leaves a site-only name below the Tier B threshold', () => {
-    const score = scoreCandidate({ ...none, nameFromSiteWithOwnerTitle: true })
-    expect(score).toBeLessThan(TIER_B_MIN_SCORE)
-    expect(assignTier({ ...base, status: 'unknown', isCatchAll: true, score })).toBe('C')
-  })
-
-  it('adds a site name plus pattern plus mailto to clear the threshold', () => {
-    const score = scoreCandidate({
-      ...none,
-      nameFromSiteWithOwnerTitle: true,
+  it('adds its signals', () => {
+    expect(scoreCandidate({
+      nameFromRegistryOrLinkedIn: true,
+      nameFromSiteWithOwnerTitle: false,
       patternMatchesKnownDomainPattern: true,
       emailSeenOnSiteOrMailto: true,
-    })
-    expect(score).toBe(55)
-    expect(assignTier({ ...base, status: 'unknown', isCatchAll: true, score })).toBe('B')
+      linkedInProfileLinksToDomain: false,
+    })).toBe(70)
+  })
+
+  it('is zero when nothing corroborates', () => {
+    expect(scoreCandidate({
+      nameFromRegistryOrLinkedIn: false,
+      nameFromSiteWithOwnerTitle: false,
+      patternMatchesKnownDomainPattern: false,
+      emailSeenOnSiteOrMailto: false,
+      linkedInProfileLinksToDomain: false,
+    })).toBe(0)
   })
 })

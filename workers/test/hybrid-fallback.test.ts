@@ -2,13 +2,13 @@
 // paid provider is the primary.
 //
 // Both paths exist because of real failures: an entire Phase 2 run produced
-// zero Tier A rows with the fallback sitting unused, and the VERIFIER=verifalia
+// zero Tier A rows with the fallback sitting unused, and the VERIFIER=apify
 // topology applied the per-campaign cap only to a fallback that was never
 // called — so the cap did not bind at all.
 
 import { describe, it, expect } from 'vitest'
 import { HybridVerifier, MemoryBudgetLedger } from '../src/verify/hybrid.js'
-import { VERIFALIA_COST_CENTS } from '../src/verify/verifalia.js'
+import { APIFY_VERIFY_COST_CENTS } from '../src/verify/apify-verifier.js'
 import type { VerifierProvider, VerifyResult, VerifyStatus } from '../src/verify/types.js'
 import { Logger } from '../src/logger.js'
 
@@ -21,7 +21,7 @@ function result(
     email, status, provider,
     is_catch_all: false, is_disposable: false, is_role: false,
     latency_ms: 1,
-    cost_cents: provider === 'verifalia' ? VERIFALIA_COST_CENTS : 0,
+    cost_cents: provider === 'apify-verifier' ? APIFY_VERIFY_COST_CENTS : 0,
     ...extra,
   }
 }
@@ -71,7 +71,7 @@ const lowTrust = (emails: string[]) => emails.map(email => ({ email, highTrustNa
 describe('rerouting when the primary cannot run', () => {
   it('sends the whole batch to the fallback, not just high-trust names', async () => {
     const primary = deadProvider('verify-svc')
-    const fallback = workingProvider('verifalia', { 'a@x.com': 'safe', 'b@x.com': 'invalid' })
+    const fallback = workingProvider('apify-verifier', { 'a@x.com': 'safe', 'b@x.com': 'invalid' })
 
     const hybrid = new HybridVerifier(
       primary, fallback, new MemoryBudgetLedger(), 500, silent, false)
@@ -83,7 +83,7 @@ describe('rerouting when the primary cannot run', () => {
     expect(fallback.calls[0].sort()).toEqual(['a@x.com', 'b@x.com'])
     expect(outcome.stats.reroutedToFallback).toBe(true)
     expect(outcome.results.find(r => r.email === 'a@x.com')?.status).toBe('safe')
-    expect(outcome.results.every(r => r.provider === 'verifalia')).toBe(true)
+    expect(outcome.results.every(r => r.provider === 'apify-verifier')).toBe(true)
   })
 
   it('does NOT reroute when the primary ran and was merely inconclusive', async () => {
@@ -91,7 +91,7 @@ describe('rerouting when the primary cannot run', () => {
     // and paying to re-ask it for every low-trust address is how the credit
     // budget disappears.
     const primary = inconclusiveProvider('verify-svc')
-    const fallback = workingProvider('verifalia')
+    const fallback = workingProvider('apify-verifier')
 
     const hybrid = new HybridVerifier(
       primary, fallback, new MemoryBudgetLedger(), 500, silent, false)
@@ -105,11 +105,11 @@ describe('rerouting when the primary cannot run', () => {
 
   it('honours the per-campaign cap when rerouting', async () => {
     const primary = deadProvider('verify-svc')
-    const fallback = workingProvider('verifalia')
+    const fallback = workingProvider('apify-verifier')
     const ledger = new MemoryBudgetLedger()
 
     // Enough budget for exactly two checks.
-    const cap = VERIFALIA_COST_CENTS * 2
+    const cap = APIFY_VERIFY_COST_CENTS * 2
     const hybrid = new HybridVerifier(primary, fallback, ledger, cap, silent, false)
 
     const outcome = await hybrid.verify('c1',
@@ -141,57 +141,57 @@ describe('rerouting when the primary cannot run', () => {
   })
 })
 
-describe('paid primary (VERIFIER=verifalia)', () => {
+describe('paid primary (VERIFIER=apify)', () => {
   it('applies the per-campaign cap to the primary', async () => {
-    const verifalia = workingProvider('verifalia')
+    const paid =workingProvider('apify-verifier')
     const none: VerifierProvider = {
       name: 'none', async available() { return false }, async verify() { return [] },
     }
     const ledger = new MemoryBudgetLedger()
 
-    const cap = VERIFALIA_COST_CENTS * 3
-    const hybrid = new HybridVerifier(verifalia, none, ledger, cap, silent, true)
+    const cap = APIFY_VERIFY_COST_CENTS * 3
+    const hybrid = new HybridVerifier(paid, none, ledger, cap, silent, true)
 
     const outcome = await hybrid.verify('c1',
       lowTrust(['a@x.com', 'b@x.com', 'c@x.com', 'd@x.com', 'e@x.com']))
 
-    expect(verifalia.calls[0]).toHaveLength(3)
+    expect(paid.calls[0]).toHaveLength(3)
     expect(outcome.stats.budgetExhausted).toBe(true)
-    expect(outcome.stats.verifaliaChecks).toBe(3)
-    expect(await ledger.spentCents('c1')).toBeCloseTo(VERIFALIA_COST_CENTS * 3, 5)
+    expect(outcome.stats.paidChecks).toBe(3)
+    expect(await ledger.spentCents('c1')).toBeCloseTo(APIFY_VERIFY_COST_CENTS * 3, 5)
   })
 
   it('spends nothing once the campaign is already over budget', async () => {
-    const verifalia = workingProvider('verifalia')
+    const paid =workingProvider('apify-verifier')
     const none: VerifierProvider = {
       name: 'none', async available() { return false }, async verify() { return [] },
     }
     const ledger = new MemoryBudgetLedger()
     await ledger.record('c1', 500) // cap already consumed
 
-    const hybrid = new HybridVerifier(verifalia, none, ledger, 500, silent, true)
+    const hybrid = new HybridVerifier(paid, none, ledger, 500, silent, true)
     const outcome = await hybrid.verify('c1', lowTrust(['a@x.com']))
 
-    expect(verifalia.calls).toHaveLength(0)
+    expect(paid.calls).toHaveLength(0)
     expect(outcome.stats.spendCents).toBe(0)
     expect(outcome.stats.budgetExhausted).toBe(true)
     expect(outcome.results[0].status).toBe('unknown')
   })
 
   it('accumulates spend across batches within one campaign', async () => {
-    const verifalia = workingProvider('verifalia')
+    const paid =workingProvider('apify-verifier')
     const none: VerifierProvider = {
       name: 'none', async available() { return false }, async verify() { return [] },
     }
     const ledger = new MemoryBudgetLedger()
-    const cap = VERIFALIA_COST_CENTS * 4
-    const hybrid = new HybridVerifier(verifalia, none, ledger, cap, silent, true)
+    const cap = APIFY_VERIFY_COST_CENTS * 4
+    const hybrid = new HybridVerifier(paid, none, ledger, cap, silent, true)
 
     await hybrid.verify('c1', lowTrust(['a@x.com', 'b@x.com', 'c@x.com']))
     const second = await hybrid.verify('c1', lowTrust(['d@x.com', 'e@x.com', 'f@x.com']))
 
     // Three spent in the first batch leaves room for exactly one more.
-    expect(verifalia.calls[1]).toHaveLength(1)
+    expect(paid.calls[1]).toHaveLength(1)
     expect(second.stats.budgetExhausted).toBe(true)
   })
 })
@@ -199,7 +199,7 @@ describe('paid primary (VERIFIER=verifalia)', () => {
 describe('provider attribution for the funnel', () => {
   it('reports which provider produced each final verdict', async () => {
     const primary = workingProvider('verify-svc', { 'a@x.com': 'safe', 'b@x.com': 'risky' })
-    const fallback = workingProvider('verifalia', { 'b@x.com': 'safe' })
+    const fallback = workingProvider('apify-verifier', { 'b@x.com': 'safe' })
 
     const hybrid = new HybridVerifier(
       primary, fallback, new MemoryBudgetLedger(), 500, silent, false)
@@ -212,6 +212,6 @@ describe('provider attribution for the funnel', () => {
     // a was decided by verify-svc; b was escalated, so the paid verdict wins and
     // the merged provider records both.
     expect(outcome.stats.byProvider['verify-svc']).toBe(1)
-    expect(outcome.stats.byProvider['verify-svc+verifalia']).toBe(1)
+    expect(outcome.stats.byProvider['verify-svc+apify-verifier']).toBe(1)
   })
 })

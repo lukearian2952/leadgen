@@ -15,7 +15,7 @@ package prober
 //     minutes. Scoped to the host because one provider refusing us says nothing
 //     about the others.
 //   - 10 dial failures within 5 minutes across all MX hosts -> the IP itself is
-//     the common factor, so cool it and route the work to Verifalia.
+//     the common factor, so cool it and route the work to the paid verifier.
 //
 // Both count *dial* failures — timeout, refused, unreachable. An SMTP reply,
 // even a rejection, means the path works and is not counted here.

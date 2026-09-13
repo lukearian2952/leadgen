@@ -46,7 +46,7 @@ function normalise(url: string): string {
 }
 
 /**
- * Usable general inboxes. Deliberately NOT Verifalia-verified: a general inbox
+ * Usable general inboxes. Deliberately NOT verified: a general inbox
  * is a supplementary column that never satisfies the gate, so spending a
  * verification credit on one buys nothing.
  */

@@ -4,7 +4,7 @@
 //
 // The dashboards answer "what is happening now". Nothing answered "what changed
 // this week", and that is the question that catches slow problems: registry-db
-// creeping toward its ceiling, the Verifalia balance drifting down, a dead
+// creeping toward its ceiling, the Apify usage allowance drifting down, a dead
 // letter nobody triaged, an alert that has been open for six days.
 //
 // It is a committed file because the point is the *diff*. A dashboard showing
@@ -18,6 +18,7 @@
 
 import { writeFileSync, mkdirSync } from 'node:fs'
 import { appPool, registryPool } from './_db.js'
+import { APIFY_VERIFY_COST_CENTS } from '../src/verify/apify-verifier.js'
 
 const toStdout = process.argv.includes('--stdout')
 // Inside the container `/opt/leadgen/docs` is not mounted, so the default
@@ -117,7 +118,8 @@ async function health(): Promise<string> {
         and not exists (
           select 1 from job_runs j
            where j.lead_id = l.id and j.stage = 'enrich:lead'
-             and (coalesce((j.detail->>'verifalia_checks')::int,0)
+             and (coalesce((j.detail->>'paid_verifier_checks')::int,0)
+                + coalesce((j.detail->>'verifalia_checks')::int,0)
                 + coalesce((j.detail->>'verify_svc_checks')::int,0)) > 0)`)
 
   if (Number(dl.n) > 0) attention.push(`${dl.n} unresolved dead letter(s) — triage or resolve with a reason`)
@@ -172,29 +174,35 @@ async function registry(): Promise<string> {
 }
 
 async function verification(): Promise<string> {
-  const user = process.env.VERIFALIA_USERNAME ?? ''
-  const pass = process.env.VERIFALIA_PASSWORD ?? ''
-  if (!user) return '_Verifalia credentials not available to this script._\n'
+  const token = process.env.APIFY_API_KEY ?? ''
+  if (!token) return '_APIFY_API_KEY not available to this script._\n'
   try {
-    const res = await fetch('https://api.verifalia.com/v2.6/credits/balance', {
-      headers: { Authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` },
+    const res = await fetch('https://api.apify.com/v2/users/me/limits', {
+      headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(20_000),
     })
-    if (!res.ok) return `_Verifalia balance check returned HTTP ${res.status}._\n`
-    const body = await res.json() as { creditPacks?: number }
-    const credits = Number(body.creditPacks ?? 0)
-
-    // ~6 checks per named lead, so this is "how many named leads can still be
-    // judged" rather than an abstract number.
-    const leads = Math.floor(credits / 6)
-    if (credits < 500) {
-      attention.push(`Verifalia is at ${credits} credits (~${leads} more named leads). ` +
-                     `Top up before the next campaign — with none, nothing reaches Tier A`)
+    if (!res.ok) return `_Apify usage check returned HTTP ${res.status}._\n`
+    const { data } = await res.json() as {
+      data?: { limits?: { maxMonthlyUsageUsd?: number }; current?: { monthlyUsageUsd?: number } }
     }
-    return `**${credits.toLocaleString()}** credits — roughly **${leads}** more named ` +
-           `leads at ~6 checks each.\n`
+    const cap = Number(data?.limits?.maxMonthlyUsageUsd ?? 0)
+    const used = Number(data?.current?.monthlyUsageUsd ?? 0)
+    const left = Math.max(0, cap - used)
+
+    // The allowance is account-wide — anything else on the Apify account draws
+    // on it too — so this is an upper bound on what verification can still
+    // spend. ~6 checks per named lead keeps it in "how many named leads can
+    // still be judged" rather than an abstract number.
+    const leads = Math.floor((left * 100) / (APIFY_VERIFY_COST_CENTS * 6))
+    if (left < 5) {
+      attention.push(`Apify has $${left.toFixed(2)} of its monthly usage limit left ` +
+                     `(~${leads} more named leads). Raise the limit before the next ` +
+                     `campaign — at zero, nothing reaches a sendable tier`)
+    }
+    return `**$${left.toFixed(2)}** of the $${cap.toFixed(2)} monthly Apify usage limit left — ` +
+           `roughly **${leads.toLocaleString()}** more named leads at ~6 checks each.\n`
   } catch (err) {
-    return `_Verifalia balance check failed: ${(err as Error).message}._\n`
+    return `_Apify usage check failed: ${(err as Error).message}._\n`
   }
 }
 

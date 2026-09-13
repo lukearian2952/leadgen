@@ -1,14 +1,15 @@
 // Phase 1 verifier self-test.
 //
-// Runs the same 10 addresses through verify-svc and through Verifalia and
-// prints a comparison. Five should be deliverable, five should not.
+// Runs the same addresses through verify-svc and through the paid Apify
+// verifier and prints a comparison.
 //
 // This is a *self-test*, not a unit test: it makes real network calls and
-// spends real Verifalia credits (10 of them, ~3 cents), so it lives in
+// spends real Apify usage (under 10 checks, about 1 cent), so it lives in
 // scripts/ and is run deliberately, never in `npm test`.
 //
 //   npm run selftest:verify
-//   npm run selftest:verify -- --provider=verify-svc   # skip Verifalia
+//   npm run selftest:verify -- --provider=verify-svc   # skip the paid verifier
+//   npm run selftest:verify -- --provider=apify        # skip verify-svc
 //
 // On a host where outbound port 25 is blocked, every verify-svc verdict comes
 // back `unknown` with a connect error. That is a hosting problem, not a code
@@ -16,7 +17,7 @@
 
 import { networkMode } from '../src/net.js'
 import { VerifySvcProvider } from '../src/verify/verifysvc.js'
-import { VerifaliaProvider } from '../src/verify/verifalia.js'
+import { ApifyVerifierProvider } from '../src/verify/apify-verifier.js'
 import type { VerifierProvider, VerifyResult } from '../src/verify/types.js'
 import { Logger } from '../src/logger.js'
 
@@ -89,7 +90,7 @@ interface Row {
   email: string
   expected: 'deliverable' | 'undeliverable'
   svc?: VerifyResult
-  verifalia?: VerifyResult
+  paid?: VerifyResult
 }
 
 function pad(s: string, n: number): string {
@@ -148,7 +149,7 @@ async function main() {
 
   // ── verify-svc ─────────────────────────────────────────────────────────────
   let svcNote = ''
-  if (only !== 'verifalia') {
+  if (only !== 'apify') {
     const url = process.env.VERIFY_URL ?? 'http://localhost:8080'
     console.log(`→ verify-svc at ${url}`)
     const outcome = await runProvider(new VerifySvcProvider(url, logger), emails)
@@ -160,27 +161,23 @@ async function main() {
     }
   }
 
-  // ── Verifalia ──────────────────────────────────────────────────────────────
-  let verifaliaNote = ''
+  // ── Apify verifier ─────────────────────────────────────────────────────────
+  let paidNote = ''
   if (only !== 'verify-svc') {
-    console.log('→ Verifalia')
-    const provider = new VerifaliaProvider(
-      process.env.VERIFALIA_USERNAME ?? '',
-      process.env.VERIFALIA_PASSWORD ?? '',
-      logger,
-    )
+    console.log('→ Apify verifier')
+    const provider = new ApifyVerifierProvider(process.env.APIFY_API_KEY ?? '', logger)
     const outcome = await runProvider(provider, emails)
     if (typeof outcome === 'string') {
-      verifaliaNote = outcome
+      paidNote = outcome
       console.log(`  skipped: ${outcome}`)
     } else {
-      for (const row of rows) row.verifalia = outcome.get(row.email)
+      for (const row of rows) row.paid = outcome.get(row.email)
     }
   }
 
   // ── Report ─────────────────────────────────────────────────────────────────
   console.log('\n' + pad('address', 46) + pad('expected', 15) +
-              pad('verify-svc', 22) + 'verifalia')
+              pad('verify-svc', 22) + 'apify')
   console.log('-'.repeat(105))
 
   let svcCorrect = 0, svcAnswered = 0
@@ -189,21 +186,21 @@ async function main() {
 
   for (const row of rows) {
     const svcMatch = verdictMatches(row.expected, row.svc)
-    const vfMatch = verdictMatches(row.expected, row.verifalia)
+    const vfMatch = verdictMatches(row.expected, row.paid)
 
     if (svcMatch !== null) { svcAnswered++; if (svcMatch) svcCorrect++ }
     if (vfMatch !== null) { vfAnswered++; if (vfMatch) vfCorrect++ }
-    if (row.svc && row.verifalia &&
-        row.svc.status !== 'unknown' && row.verifalia.status !== 'unknown') {
+    if (row.svc && row.paid &&
+        row.svc.status !== 'unknown' && row.paid.status !== 'unknown') {
       bothAnswered++
-      if (row.svc.status === row.verifalia.status) agree++
+      if (row.svc.status === row.paid.status) agree++
     }
 
     const svcCell = row.svc
       ? `${symbol(svcMatch)} ${row.svc.status}${row.svc.is_catch_all ? ' (catch-all)' : ''}`
       : '—'
-    const vfCell = row.verifalia
-      ? `${symbol(vfMatch)} ${row.verifalia.status}${row.verifalia.is_catch_all ? ' (catch-all)' : ''}`
+    const vfCell = row.paid
+      ? `${symbol(vfMatch)} ${row.paid.status}${row.paid.is_catch_all ? ' (catch-all)' : ''}`
       : '—'
 
     console.log(pad(row.email, 46) + pad(row.expected, 15) + pad(svcCell, 22) + vfCell)
@@ -214,14 +211,14 @@ async function main() {
   // "answered" is the plumbing check: did the provider return a verdict at all.
   // "scored" excludes catch-all domains, where no verdict is provable.
   const svcVerdicts = rows.filter(r => r.svc && r.svc.status !== 'unknown').length
-  const vfVerdicts = rows.filter(r => r.verifalia && r.verifalia.status !== 'unknown').length
+  const vfVerdicts = rows.filter(r => r.paid && r.paid.status !== 'unknown').length
   const svcRan = rows.filter(r => r.svc).length
-  const vfRan = rows.filter(r => r.verifalia).length
+  const vfRan = rows.filter(r => r.paid).length
 
   console.log(`verify-svc : ${svcCorrect}/${svcAnswered} scored correct · ` +
               `${svcVerdicts}/${svcRan} answered · ` +
               `${svcRan - svcAnswered} unscoreable (unknown or catch-all)`)
-  console.log(`verifalia  : ${vfCorrect}/${vfAnswered} scored correct · ` +
+  console.log(`apify      : ${vfCorrect}/${vfAnswered} scored correct · ` +
               `${vfVerdicts}/${vfRan} answered · ` +
               `${vfRan - vfAnswered} unscoreable (unknown or catch-all)`)
   if (bothAnswered) {
@@ -240,14 +237,14 @@ async function main() {
       '\n⚠  PORT 25 BLOCKED — every verify-svc probe failed to connect.\n' +
       '   This is a hosting restriction, not a defect. Hostinger blocks outbound\n' +
       '   port 25 by default on VPS plans and unblocks it on request.\n' +
-      '   Until it is open, run VERIFIER=verifalia.',
+      '   Until it is open, run VERIFIER=apify.',
     )
     process.exit(0)
   }
 
   const from = (process.env.VERIFY_FROM_EMAIL ?? '').trim().toLowerCase()
   const fromRow = rows.find(r => r.email === from)
-  const fromVerdict = fromRow?.verifalia ?? fromRow?.svc
+  const fromVerdict = fromRow?.paid ?? fromRow?.svc
   if (from && fromVerdict && fromVerdict.status === 'invalid') {
     console.log(
       `\n⚠  VERIFY_FROM_EMAIL (${from}) is NOT deliverable.\n` +
@@ -258,7 +255,7 @@ async function main() {
   }
 
   if (svcNote) console.log(`\nnote: ${svcNote}`)
-  if (verifaliaNote) console.log(`note: ${verifaliaNote}`)
+  if (paidNote) console.log(`note: ${paidNote}`)
 
   const anyAnswered = svcAnswered + vfAnswered > 0
   if (!anyAnswered) {

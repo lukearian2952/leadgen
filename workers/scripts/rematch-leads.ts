@@ -3,7 +3,7 @@
 // ── Why a subset rather than the campaign ────────────────────────────────────
 //
 // `registry:match` chains to `enrich:lead`, which constructs candidate
-// mailboxes and verifies them through Verifalia at roughly 2.15¢ a check. Over
+// mailboxes and verifies them through the paid verifier. At Verifalia's measured 2.15¢ a check, over
 // 1,042 leads that is the whole remaining budget spent re-deciding rows whose
 // inputs did not change. A lead whose name did not change cannot change tier,
 // so the only rows worth re-running are the ones `registry-coverage-delta.ts`
@@ -46,17 +46,18 @@ if (source === '--all') {
 if (!ids.length) throw new Error('no lead ids to re-match')
 
 // Guard against the expensive mistake. 51 leads is a bounded experiment; the
-// whole campaign is the entire remaining Verifalia budget, and if that is
+// whole campaign is the entire remaining verification budget, and if that is
 // genuinely wanted it should be a deliberate `--all`.
-const VERIFY_CENTS_PER_LEAD = 12   // ~5.5 candidate checks at 2.15¢, measured
+// ~5.5 candidate checks at ~0.11¢ on Apify. Was 12 at Verifalia's measured 2.15¢.
+const VERIFY_CENTS_PER_LEAD = 1
 const estimate = ids.length * VERIFY_CENTS_PER_LEAD
 const { rows: [spent] } = await db.query<{ cents: string }>(
   `select coalesce(round(sum(cost_cents)), 0) cents from source_costs
-    where campaign_id = $1 and source = 'verifalia'`, [campaignId])
+    where campaign_id = $1 and source in ('apify-verifier', 'verifalia')`, [campaignId])
 const already = Number(spent.cents)
 
 console.log(`leads to re-match:   ${ids.length}`)
-console.log(`verifalia spent:     ${already}¢`)
+console.log(`verification spent:  ${already}¢`)
 console.log(`rough added estimate: ${estimate}¢  →  ${already + estimate}¢`)
 console.log(`campaign cap:        3000¢`)
 if (already + estimate > 3000) {

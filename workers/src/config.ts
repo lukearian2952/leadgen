@@ -74,8 +74,9 @@ const SPECS: VarSpec[] = [
   { name: 'SERPER_MAX_QUERIES_PER_CAMPAIGN', requiredFor: [],
     degrades: 'Serper query cap defaults to 500 per campaign' },
   { name: 'CRAWL4AI_URL',             requiredFor: ['crawl'] },
-  { name: 'GOOGLE_MAPS_SCRAPER_URL',  requiredFor: ['maps'] },
-  { name: 'GOOGLE_PLACES_API_KEY',    requiredFor: [],
+  { name: 'GOOGLE_MAPS_SCRAPER_URL',  requiredFor: [],
+    degrades: 'unused since discovery moved to the official Places API' },
+  { name: 'GOOGLE_PLACES_API_KEY',    requiredFor: ['maps'],
     degrades: 'place_id resolution fallback is unavailable (scraper-only Maps discovery)' },
 
   // Registry
@@ -102,11 +103,11 @@ const SPECS: VarSpec[] = [
   { name: 'VERIFY_FROM_EMAIL',    requiredFor: ['verify'] },
   { name: 'VERIFIER',             requiredFor: [],
     degrades: "defaults to 'hybrid'" },
-  { name: 'VERIFALIA_USERNAME',   requiredFor: [],
-    degrades: 'no safety net when verify-svc returns unknown/risky on a Tier-B candidate' },
-  { name: 'VERIFALIA_PASSWORD',   requiredFor: [] },
-  { name: 'VERIFALIA_MAX_CENTS_PER_CAMPAIGN', requiredFor: [],
-    degrades: 'defaults to 500' },
+  { name: 'APIFY_API_KEY',        requiredFor: [],
+    degrades: 'no paid verifier — under VERIFIER=hybrid, unknown/risky verify-svc ' +
+              'verdicts on Tier-B candidates get no second opinion' },
+  { name: 'APIFY_VERIFY_MAX_CENTS_PER_CAMPAIGN', requiredFor: [],
+    degrades: 'paid verification cap defaults to 500 cents per campaign' },
 
   // LinkedIn
   { name: 'LINKEDIN_ACCOUNTS', requiredFor: [],
@@ -206,10 +207,11 @@ export interface Config {
     heloDomain: string
     fromEmail: string
   }
-  verifier: 'reacher' | 'verifalia' | 'hybrid'
-  verifalia: {
-    username: string
-    password: string
+  /** 'apify' = the paid verifier is primary; 'hybrid' = verify-svc first; 'reacher' = verify-svc only. */
+  verifier: 'reacher' | 'apify' | 'hybrid'
+  apifyVerifier: {
+    apiKey: string
+    /** Hard per-campaign ceiling on paid verification spend, in cents. */
     maxCentsPerCampaign: number
   }
   linkedinAccounts: Array<{ email: string; password: string; liAt: string }>
@@ -263,16 +265,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Not thrown — printed by the caller so it lands in the structured log.
   ;(loadConfig as { lastDegraded?: string[] }).lastDegraded = degraded
 
-  const verifier = (env.VERIFIER ?? 'hybrid').trim() as Config['verifier']
-  if (!['reacher', 'verifalia', 'hybrid'].includes(verifier)) {
+  // 'verifalia' is accepted as an alias for 'apify'. It selected the
+  // paid-primary topology, which is unchanged — only the provider behind it
+  // was replaced — and refusing it would take the fleet down on deploy for a
+  // rename in the server's .env.
+  const rawVerifier = (env.VERIFIER ?? 'hybrid').trim()
+  const verifier = (rawVerifier === 'verifalia' ? 'apify' : rawVerifier) as Config['verifier']
+  if (!['reacher', 'apify', 'hybrid'].includes(verifier)) {
     throw new ConfigError(
-      `VERIFIER="${verifier}" is not valid. Expected reacher, verifalia or hybrid. ` +
+      `VERIFIER="${rawVerifier}" is not valid. Expected apify, hybrid or reacher. ` +
       "('reacher' is kept as an alias for the self-hosted verifier — it now routes " +
       'to verify-svc, which wraps AfterShip/email-verifier.)',
     )
   }
-  if (verifier === 'verifalia' && !(env.VERIFALIA_USERNAME ?? '').trim()) {
-    throw new ConfigError('VERIFIER=verifalia but VERIFALIA_USERNAME is not set.')
+  if (verifier === 'apify' && !(env.APIFY_API_KEY ?? '').trim()) {
+    throw new ConfigError(`VERIFIER=${rawVerifier} but APIFY_API_KEY is not set.`)
+  }
+  if (rawVerifier === 'verifalia') {
+    degraded.push("VERIFIER=verifalia — Verifalia is no longer used; this now means 'apify'. Rename it in .env")
   }
 
   const ips = (env.VERIFY_IPS ?? '').split(',').map(s => s.trim()).filter(Boolean)
@@ -325,10 +335,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       fromEmail:  env.VERIFY_FROM_EMAIL ?? '',
     },
     verifier,
-    verifalia: {
-      username: env.VERIFALIA_USERNAME ?? '',
-      password: env.VERIFALIA_PASSWORD ?? '',
-      maxCentsPerCampaign: Number(env.VERIFALIA_MAX_CENTS_PER_CAMPAIGN ?? 500),
+    apifyVerifier: {
+      apiKey: env.APIFY_API_KEY ?? '',
+      maxCentsPerCampaign: Number(env.APIFY_VERIFY_MAX_CENTS_PER_CAMPAIGN ?? 500),
     },
     linkedinAccounts: parseLinkedinAccounts(env.LINKEDIN_ACCOUNTS ?? ''),
     concurrency: Number(env.WORKER_CONCURRENCY ?? 5),

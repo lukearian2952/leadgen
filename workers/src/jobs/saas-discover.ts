@@ -24,6 +24,7 @@
 
 import type { Task } from 'graphile-worker'
 import { wrapTask, jobKey } from './wrap.js'
+import { isUnlimitedTarget } from '../lib/targets.js'
 import type { TaskDeps } from './index.js'
 import { makeSaasDiscovery } from '../sources/saas.js'
 import { makeSerpProvider } from '../sources/serp-provider.js'
@@ -92,7 +93,11 @@ export function makeSaasDiscoverTask(deps: TaskDeps): Task {
     // nobody asked for.
     const { rows: [held] } = await db.query<{ n: string }>(
       `select count(*) n from leads where campaign_id = $1`, [campaignId])
-    const room = Math.max(0, targetCount - Number(held.n))
+    // `target_count = 0` is "no target" — see UNLIMITED_TARGET in
+    // maps-discover. Without this the sentinel reads as a target of zero and
+    // the run stops before it starts.
+    const unlimited = isUnlimitedTarget(targetCount)
+    const room = unlimited ? Infinity : Math.max(0, targetCount - Number(held.n))
     if (room === 0) {
       ctx.logger.info('saas discovery: campaign already at target', {
         campaignId, targetCount, held: Number(held.n),

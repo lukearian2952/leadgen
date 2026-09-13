@@ -2,7 +2,7 @@
 //
 // ── Why this is not the same as re-running the stage for everything ──────────
 //
-// A Verifalia outage produces `email_status = 'unknown'`, which is the *absence
+// A verifier outage produces `email_status = 'unknown'`, which is the *absence
 // of a verdict*, not a statement about the mailbox. Those rows land at Tier C
 // —"named, not reachable"— indistinguishably from a row we genuinely could not
 // reach. Once credits exist, only those rows can change: a lead whose address
@@ -40,17 +40,17 @@ const { rows: targets } = await db.query<{ id: string; business_name: string }>(
 
 const { rows: [spent] } = await db.query<{ cents: string }>(
   `select coalesce(round(sum(cost_cents)), 0) cents from source_costs
-    where campaign_id = $1 and source = 'verifalia'`, [campaignId])
+    where campaign_id = $1 and source in ('apify-verifier', 'verifalia')`, [campaignId])
 
-// Measured on the run that exhausted the account: 224 candidate checks across
-// 51 leads, so ~4.4 checks each at 0.3¢.
-const CENTS_PER_LEAD = 1.4
+// ~4.4 candidate checks per lead — measured on the run that exhausted the old
+// Verifalia account, 224 checks across 51 leads — at ~0.11¢ a check on Apify.
+const CENTS_PER_LEAD = 0.5
 const estimate = Math.ceil(targets.length * CENTS_PER_LEAD)
 const already = Number(spent.cents)
 
 console.log(`campaign ${campaignId}`)
 console.log(`  named but unverified: ${targets.length}`)
-console.log(`  verifalia spent:      ${already}¢`)
+console.log(`  verification spent:   ${already}¢`)
 console.log(`  rough estimate:       +${estimate}¢  →  ${already + estimate}¢ of 3000¢`)
 
 if (!targets.length) {

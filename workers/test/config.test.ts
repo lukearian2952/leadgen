@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { loadConfig, ConfigError, declaredVars } from '../src/config.js'
+import { loadConfig, ConfigError, declaredVars, degradedWarnings } from '../src/config.js'
 
 const CORE = {
   DATABASE_URL: 'postgres://pooled/db',
@@ -61,10 +61,27 @@ describe('fail-fast config', () => {
     } as NodeJS.ProcessEnv)).toThrowError(/VERIFIER="truemail"/)
   })
 
-  it('refuses VERIFIER=verifalia without Verifalia credentials', () => {
+  it('refuses VERIFIER=apify without APIFY_API_KEY', () => {
+    expect(() => loadConfig({
+      ...CORE, WORKER_ROLE: 'scheduler', VERIFIER: 'apify',
+    } as NodeJS.ProcessEnv)).toThrowError(/APIFY_API_KEY/)
+  })
+
+  it('boots a pre-swap VERIFIER=verifalia as the paid-primary topology, and says so', () => {
+    // The server .env says `verifalia` while port 25 is blocked. Refusing it
+    // would take the fleet down on deploy for a rename.
+    const config = loadConfig({
+      ...CORE, WORKER_ROLE: 'scheduler', VERIFIER: 'verifalia', APIFY_API_KEY: 'key',
+    } as NodeJS.ProcessEnv)
+    expect(config.verifier).toBe('apify')
+    expect(config.apifyVerifier.apiKey).toBe('key')
+    expect(degradedWarnings().some(w => w.startsWith('VERIFIER=verifalia'))).toBe(true)
+  })
+
+  it('still refuses VERIFIER=verifalia when there is no APIFY_API_KEY to run it on', () => {
     expect(() => loadConfig({
       ...CORE, WORKER_ROLE: 'scheduler', VERIFIER: 'verifalia',
-    } as NodeJS.ProcessEnv)).toThrowError(/VERIFALIA_USERNAME/)
+    } as NodeJS.ProcessEnv)).toThrowError(/APIFY_API_KEY/)
   })
 
   it('parses multiple VERIFY_IPS and trims whitespace', () => {

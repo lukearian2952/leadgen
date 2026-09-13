@@ -36,11 +36,16 @@ const STYLES = {
 
 /** Human titles per alert kind. Falls back to the raw kind for anything new. */
 const TITLES: Record<string, string> = {
+  verifier_payment_required: 'The email verifier cannot run — Apify account is out of usage',
+  verifier_unauthorized: 'The email verifier rejected our Apify credentials',
+  // Raised before the Apify verifier replaced Verifalia. Kept so alerts still
+  // open from then render as sentences.
   verifalia_payment_required: 'Verifalia is out of credits',
   verifalia_unauthorized: 'Verifalia rejected our credentials',
   verifier_all_ips_cooling: 'All verification IPs are cooling',
   no_verifier_available: 'No verifier is available',
   tiered_rows_unverified: 'Some leads were tiered without being verified',
+  no_registry_coverage: 'No business registry covers this location',
 }
 
 interface Props {

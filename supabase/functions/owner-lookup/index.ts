@@ -13,7 +13,7 @@
 //       corroborates the name
 //
 // Then, for any lead with a name but no mailbox, construct candidate addresses
-// and let Verifalia decide — refusing to guess at all on catch-all domains,
+// and let the email verifier decide — refusing to guess at all on catch-all domains,
 // where every guess would verify and none would be trustworthy.
 //
 // Runs in batches and self-chains, because an edge function has a wall clock
@@ -34,7 +34,7 @@ import {
   isValidEmail, isGenericLocalPart, isJunkDomain, isFreemail, freemailAllowed,
 } from '../_shared/identity.ts'
 import { hasMxBatch } from '../_shared/dns.ts'
-import { verifyEmails, isStrictlyDeliverable, probeSaysCatchAll } from '../_shared/verifalia.ts'
+import { verifyEmails, isStrictlyDeliverable, probeSaysCatchAll } from '../_shared/email-verify.ts'
 import { lookupOwnerByDomain, providerConfigured } from '../_shared/provider.ts'
 import { startActor, ACTOR2 } from '../_shared/apify.ts'
 import { finalizeCampaign } from '../_shared/finalize.ts'
@@ -233,9 +233,8 @@ Deno.serve(async (req) => {
 
   const ANTHROPIC_KEY = Deno.env.get('ANTHROPIC_API_KEY')
   const APIFY_KEY     = Deno.env.get('APIFY_API_KEY')!
-  const VERIF_USER    = Deno.env.get('VERIFALIA_USERNAME') ?? ''
-  const VERIF_PASS    = Deno.env.get('VERIFALIA_PASSWORD') ?? ''
-  const canVerify     = !!(VERIF_USER && VERIF_PASS)
+  // Verification runs on the same Apify account as actors 1 and 2.
+  const canVerify     = !!APIFY_KEY
 
   // Claim the stage. 20 = arriving from the Apify webhook, 21 = already in
   // owner-lookup.
@@ -328,7 +327,7 @@ Deno.serve(async (req) => {
 
   const mxMap = await hasMxBatch(resolved.map(r => r.domain).filter(Boolean))
 
-  // ── One Verifalia job for the whole batch ─────────────────────────────────
+  // ── One verifier run for the whole batch ──────────────────────────────────
 
   const toVerify: string[] = []
   for (const r of resolved) {
@@ -342,17 +341,17 @@ Deno.serve(async (req) => {
   let verifyIncomplete = false
 
   if (canVerify && toVerify.length) {
-    const outcome = await verifyEmails(toVerify, VERIF_USER, VERIF_PASS)
+    const outcome = await verifyEmails(toVerify, APIFY_KEY)
     verified = outcome.results
     verifyIncomplete = outcome.incomplete
     if (outcome.error) {
-      await log(sb, campaign_id, `Verifalia: ${outcome.error}`, 'warning')
+      await log(sb, campaign_id, `Email verifier: ${outcome.error}`, 'warning')
     }
   } else if (toVerify.length) {
     // Unverified addresses are exactly what produced the bounce rate, so this
     // is fatal for the affected rows rather than a "save anyway".
     verifyIncomplete = true
-    await log(sb, campaign_id, 'Verifalia credentials are not set — rows parked as pending_verify', 'warning')
+    await log(sb, campaign_id, 'APIFY_API_KEY is not set, so nothing can be verified — rows parked as pending_verify', 'warning')
   }
 
   // ── Persist ───────────────────────────────────────────────────────────────
@@ -374,7 +373,7 @@ Deno.serve(async (req) => {
 
     let ownerEmail = ''
     let ownerStatus = ''
-    let verifaliaStatus = ''
+    let verdictDetail = ''
     let pendingVerify = false
 
     const attempted = [
@@ -395,7 +394,7 @@ Deno.serve(async (req) => {
           if (isStrictlyDeliverable(entry)) {
             ownerEmail = email
             ownerStatus = 'deliverable'
-            verifaliaStatus = entry!.status
+            verdictDetail = entry!.status
             break
           }
         }
@@ -403,7 +402,7 @@ Deno.serve(async (req) => {
         if (!ownerEmail) {
           const first = attempted.map(e => verified.get(e)).find(Boolean)
           ownerStatus = (first?.classification ?? '').toLowerCase()
-          verifaliaStatus = first?.status ?? ''
+          verdictDetail = first?.status ?? ''
         }
       }
     }
@@ -426,7 +425,7 @@ Deno.serve(async (req) => {
       owner_source:      r.source,
       owner_email:       ownerEmail,
       email_status:      ownerStatus,
-      email_verifalia_status: verifaliaStatus,
+      email_verifalia_status: verdictDetail,
       mx_ok:             mxOk,
       domain_catch_all:  domainCatchAll,
       pending_verify:    pendingVerify,
@@ -441,7 +440,7 @@ Deno.serve(async (req) => {
   const spend: SpendCounters = {
     haiku_input_token:  usage.inputTokens,
     haiku_output_token: usage.outputTokens,
-    verifalia_credit:   new Set(toVerify).size,
+    email_verify_check: new Set(toVerify).size,
     page_fetch:         pageFetches,
   }
   await recordSpend(sb, campaign_id, spend)

@@ -31,8 +31,7 @@ exec docker run --rm --network leadgen_default \
   -e REGISTRY_DATABASE_URL="postgres://registry:${REGISTRY_DB_PASSWORD}@registry-db:5432/registry" \
   -e HUNTER_API_KEY="$HUNTER_API_KEY" \
   -e MAILBOX_PROVIDER="$MAILBOX_PROVIDER" \
-  -e VERIFALIA_USERNAME="$VERIFALIA_USERNAME" \
-  -e VERIFALIA_PASSWORD="$VERIFALIA_PASSWORD" \
+  -e APIFY_API_KEY="$APIFY_API_KEY" \
   -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
   -e SEARXNG_URL="${SEARXNG_URL:-http://searxng:8080}" \
   -e SERPER_API_KEY="$SERPER_API_KEY" \

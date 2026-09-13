@@ -9,8 +9,16 @@ import type { Pool } from 'pg'
 import type { Logger } from '../logger.js'
 
 /** Alert kinds. Stable strings — the UI matches on them. */
-export const ALERT_VERIFALIA_PAYMENT = 'verifalia_payment_required'
-export const ALERT_VERIFALIA_AUTH    = 'verifalia_unauthorized'
+/**
+ * The paid verifier's account cannot run a check: out of prepaid usage or at
+ * its monthly limit (402), or the token is rejected (401/403).
+ *
+ * Renamed from `verifalia_payment_required` / `verifalia_unauthorized` when the
+ * Apify actor replaced Verifalia. The banner keeps titles for the old kinds so
+ * alerts opened before the swap still read as sentences.
+ */
+export const ALERT_VERIFIER_PAYMENT = 'verifier_payment_required'
+export const ALERT_VERIFIER_AUTH    = 'verifier_unauthorized'
 export const ALERT_VERIFIER_COOLING  = 'verifier_all_ips_cooling'
 export const ALERT_NO_VERIFIER       = 'no_verifier_available'
 /**
@@ -28,6 +36,20 @@ export const ALERT_NO_VERIFIER       = 'no_verifier_available'
  * zero verification checks is a bug, not a result.
  */
 export const ALERT_UNVERIFIED_TIERED = 'tiered_rows_unverified'
+/**
+ * The campaign's state has no business-registry adapter.
+ *
+ * Registry coverage is the single largest determinant of whether a campaign
+ * can name anybody, and it is invisible from the UI. Businesses named, by
+ * state, across every run to 2026-08-29: FL 66%, NY 48%, CO 45% — against CA
+ * 15%, IL 14%, NC 10%. `no_owner_first_name` is 60% of all rejections.
+ *
+ * Without this alert the difference surfaces only as `completed_low_yield`,
+ * which the UI presents as "the run worked and the niche did not" — and a "med
+ * spa / Los Angeles" run was read exactly that way when the niche was fine and
+ * the pipeline simply had no source that could name a Californian owner.
+ */
+export const ALERT_NO_REGISTRY_COVERAGE = 'no_registry_coverage'
 
 export type AlertSeverity = 'info' | 'warning' | 'error'
 

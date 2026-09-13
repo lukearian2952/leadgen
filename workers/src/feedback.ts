@@ -4,7 +4,7 @@
 //
 // Three phases have failed to move Tier A off 1, and the reason is now clear:
 // nothing in this pipeline ever learns whether an address actually worked.
-// `domain_patterns` only learns from a Verifalia `safe`, which is a prediction,
+// `domain_patterns` only learns from a verifier `safe`, which is a prediction,
 // not an outcome. A real send is the only ground truth there is.
 //
 // This endpoint is where that truth comes back in. It is deliberately not

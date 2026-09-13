@@ -1,7 +1,7 @@
 // The hard gate.
 //
 // A lead is exportable only if we can name a human, reach them at a mailbox
-// Verifalia calls Deliverable, and show the business is the right type in the
+// the email verifier calls Deliverable, and show the business is the right type in the
 // right place. This is a pure function over already-persisted columns so that
 // finalize, the watchdog and the export all reach identical verdicts, and so a
 // rejected row can be re-judged later without re-spending any API budget.

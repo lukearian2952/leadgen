@@ -1,4 +1,4 @@
-// Fire the Verifalia 402 alert once, for real, so the banner is seen live.
+// Fire the paid verifier's 402 alert once, for real, so the banner is seen live.
 //
 // ── Why a drill rather than a unit test ─────────────────────────────────────
 //
@@ -9,16 +9,18 @@
 // could be malformed, and every one of those failures looks exactly like "no
 // alerts right now".
 //
-// Verifalia's 402 is the condition the whole mechanism was built for — it took
-// out a run's entire verification and left only a container log — and it is
-// also the one condition we cannot summon on demand, because summoning it means
-// spending the credit balance to zero.
+// A 402 from the paid verifier is the condition the whole mechanism was built
+// for — Verifalia's took out a run's entire verification and left only a
+// container log — and it is also the one condition we cannot summon on demand,
+// because summoning it means spending the account to zero.
 //
-// So this drives the real `VerifaliaProvider` against a local stub that answers
-// 402. Everything downstream of the HTTP response is production code: the
-// status check, `raiseCredentialAlert`, `PgAlertSink`, `raise_alert`, the row,
-// the Realtime publication, and whatever the UI does with it. Only the upstream
-// answer is faked, which is the one part that is not ours.
+// So this drives the real `ApifyVerifierProvider` against a local stub that
+// answers the way Apify does when it refuses to run a paid actor. Everything
+// downstream of the HTTP response is production code: the status check, the
+// error-type classification, `raiseCredentialAlert`, `PgAlertSink`,
+// `raise_alert`, the row, the Realtime publication, and whatever the UI does
+// with it. Only the upstream answer is faked, which is the one part that is not
+// ours.
 //
 // The alert is raised against a throwaway campaign so nothing real is annotated,
 // and `--clear` acknowledges it and deletes the campaign afterwards.
@@ -30,8 +32,8 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { appPool } from './_db.js'
-import { VerifaliaProvider } from '../src/verify/verifalia.js'
-import { PgAlertSink, ALERT_VERIFALIA_PAYMENT } from '../src/verify/alerts.js'
+import { ApifyVerifierProvider } from '../src/verify/apify-verifier.js'
+import { PgAlertSink, ALERT_VERIFIER_PAYMENT } from '../src/verify/alerts.js'
 
 const MARKER = 'alert-402-drill'
 const db = appPool(2)
@@ -65,25 +67,31 @@ async function raise(): Promise<void> {
   console.log(`drill campaign ${campaignId}`)
 
   // ── the stub ──────────────────────────────────────────────────────────────
+  // The body Apify sends when the account cannot pay for a paid actor.
   const server = createServer((_req, res) => {
     res.writeHead(402, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ help: 'stubbed 402 — alert drill, not a real Verifalia response' }))
+    res.end(JSON.stringify({ error: {
+      type: 'not-enough-usage-to-run-paid-actor',
+      message: 'stubbed 402 — alert drill, not a real Apify response',
+    } }))
   })
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
   const { port } = server.address() as AddressInfo
   console.log(`stub answering 402 on 127.0.0.1:${port}`)
 
   const sink = new PgAlertSink(db, logger)
-  const provider = new VerifaliaProvider(
-    'drill', 'drill', logger, 5_000, sink, campaignId,
-    `http://127.0.0.1:${port}/v2.5`)
+  const provider = new ApifyVerifierProvider('drill', logger, {
+    maxWaitMs: 5_000, alerts: sink, campaignId,
+    baseUrl: `http://127.0.0.1:${port}/v2`, retryDelaysMs: [],
+  })
 
   // Real provider, real 402 handling, real alert sink.
   const results = await provider.verify(['drill@example.com', 'drill2@example.com'])
   server.close()
 
   console.log(`provider returned ${results.length} results, statuses: ` +
-              `${[...new Set(results.map(r => r.status))].join(',') || '(none)'}`)
+              `${[...new Set(results.map(r => r.status))].join(',') || '(none)'}, ` +
+              `unavailable: ${results.filter(r => r.unavailable).length}`)
 
   // ── what the UI will select ───────────────────────────────────────────────
   //
@@ -99,10 +107,10 @@ async function raise(): Promise<void> {
   console.log(`\nopen alerts useAlerts(${campaignId?.slice(0, 8)}) would return: ${rows.length}`)
   for (const r of rows) console.log(' ', JSON.stringify(r))
 
-  const hit = rows.find(r => (r as { kind: string }).kind === ALERT_VERIFALIA_PAYMENT)
+  const hit = rows.find(r => (r as { kind: string }).kind === ALERT_VERIFIER_PAYMENT)
   console.log(hit
-    ? `\nOK — ${ALERT_VERIFALIA_PAYMENT} is open and visible to the banner.`
-    : `\nFAIL — the 402 did not produce an open ${ALERT_VERIFALIA_PAYMENT} alert.`)
+    ? `\nOK — ${ALERT_VERIFIER_PAYMENT} is open and visible to the banner.`
+    : `\nFAIL — the 402 did not produce an open ${ALERT_VERIFIER_PAYMENT} alert.`)
 
   const { rows: [pub] } = await db.query<{ n: string }>(
     `select count(*) n from pg_publication_tables
@@ -119,7 +127,7 @@ async function clear(): Promise<void> {
     `update alerts set acknowledged_at = now()
       where acknowledged_at is null and kind = $1
         and (campaign_id = $2 or ($2 is null and campaign_id is null))`,
-    [ALERT_VERIFALIA_PAYMENT, campaignId])
+    [ALERT_VERIFIER_PAYMENT, campaignId])
   console.log(`acknowledged ${acked} alert(s)`)
   if (campaignId) {
     await db.query(`delete from campaigns where id = $1`, [campaignId])

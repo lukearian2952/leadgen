@@ -19,8 +19,19 @@ import type { Logger } from '../logger.js'
 
 export const BYTES_PER_BUSINESS_BUDGET = 2_000_000
 
+/**
+ * Fallback budget for a campaign that was not given one explicitly.
+ *
+ * `target_count = 0` means unlimited, and `Math.max(1, 0)` read that as a
+ * single business — a 2 MB budget, which the first page of the first scrape
+ * would exhaust. An unlimited run gets the standing default instead; it is
+ * bounded by its city list and by this number, not by a target.
+ */
+export const UNLIMITED_DEFAULT_BUDGET_BYTES = 2_500_000_000
+
 export function defaultBudgetBytes(targetCount: number): number {
-  return Math.max(1, targetCount) * BYTES_PER_BUSINESS_BUDGET
+  if (!targetCount || targetCount <= 0) return UNLIMITED_DEFAULT_BUDGET_BYTES
+  return targetCount * BYTES_PER_BUSINESS_BUDGET
 }
 
 /**

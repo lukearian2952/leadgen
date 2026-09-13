@@ -65,7 +65,7 @@ Shared utilities live in `supabase/functions/_shared/`:
 - `llm.ts` — Anthropic calls, all using structured outputs (`output_config.format`)
 - `provider.ts` — Hunter / Apollo domain lookup, on our key
 - `dns.ts` — MX check over DNS-over-HTTPS
-- `verifalia.ts` — batch verification, returning classification **and** status (catch-all detection)
+- `email-verify.ts` — batch verification through the BounceVerify Apify actor, translated into Verifalia's classification **and** status vocabulary so the gate is unchanged (catch-all detection)
 - `gate.ts` / `finalize.ts` — the hard gate, and the single place that applies it
 - `apify.ts` / `spend.ts` — actor runs, and per-campaign cost accounting
 
@@ -76,7 +76,7 @@ Orchestrated by `campaign-orchestrator`, which routes on `campaigns.current_step
 1. **Step 1** (`step1-scrape-businesses`) — Google Places Text Search + Place Details. Requests `formatted_address,address_components,types,business_status,user_ratings_total,editorial_summary` on top of name/phone/website, and **drops** anything not `OPERATIONAL`, outside the requested state/country, or whose `types` don't match the niche. Drop counts per reason go to the log and `stat_dropped_step1`. Checkpoints every 25 rows, then chains to step 2.
 2. **Step 2** (`step2-enrich-contacts`) — starts Apify Actor 1 and returns. `current_step = 20` means "Apify in flight."
 3. **Actor 1** (`apify-webhook`) — records general inboxes into `leads.email` and any owner-titled enrichment record as an **unverified** owner hint. It no longer decides whether an address is sendable.
-4. **Owner lookup** (`owner-lookup`) — `current_step = 21`. The stage that answers "which human runs this business, and what mailbox reaches them?" Per lead, cheapest strategy first: an actor-1 hint → site crawl + Haiku extraction → data provider → model proposal corroborated against the site. Then constructs candidate addresses for anyone named but mailbox-less, and verifies the whole batch through Verifalia in one job. Batches of 10, self-chains, claims through a stale lease.
+4. **Owner lookup** (`owner-lookup`) — `current_step = 21`. The stage that answers "which human runs this business, and what mailbox reaches them?" Per lead, cheapest strategy first: an actor-1 hint → site crawl + Haiku extraction → data provider → model proposal corroborated against the site. Then constructs candidate addresses for anyone named but mailbox-less, and verifies the whole batch through the Apify email verifier in one run. Batches of 10, self-chains, claims through a stale lease.
 5. **Actor 2** (`apify-webhook`) — one more pass for general inboxes only, then finalize.
 6. **Finalize** (`_shared/finalize.ts`) — applies the gate to every lead, writes `gate_passed`/`reject_reason`, sets `stat_owner_ready`, and picks `completed` vs `completed_low_yield`.
 7. **Export** (`campaign-export`) — writes **two** CSVs: gate-passing rows, and a `-rejected.csv` with `reject_reason`. Both as 1-hour signed URLs.
@@ -88,13 +88,13 @@ Orchestrated by `campaign-orchestrator`, which routes on `campaigns.current_step
 A lead reaches the main CSV only if **all** of these hold. Anything else goes to the rejected bucket with a reason — never into the main export.
 
 1. `owner_first_name` is a single letters-only token, 2–20 chars, and not a company/role/department word.
-2. `owner_email` is present, is not a role inbox (`info@`, `hello@`, …), is not freemail unless the business runs on freemail *and* the local part contains the owner's name, and Verifalia classified it **exactly** `Deliverable` — no Risky, no Unknown, no catch-all.
+2. `owner_email` is present, is not a role inbox (`info@`, `hello@`, …), is not freemail unless the business runs on freemail *and* the local part contains the owner's name, and the verifier classified it **exactly** `Deliverable` — no Risky, no Unknown, no catch-all.
 3. The website domain has MX and is not a placeholder (`godaddy.com`, `mysite.com`, `wixpress.com`, …).
 4. The Place Details address is inside the requested state/country.
 5. The Place Details `types` match the niche's allowed types.
 
 Two rules the code depends on:
-- **`email_status` is the classification of `owner_email` only.** General inboxes go to `email` and are deliberately *not* Verifalia-verified — they never satisfy the gate, so a credit spent on one buys nothing.
+- **`email_status` is the classification of `owner_email` only.** General inboxes go to `email` and are deliberately *not* verified — they never satisfy the gate, so a credit spent on one buys nothing.
 - **Verification failure is fatal for the row, not ignorable.** Rows with no verdict are parked `pending_verify = true`; the watchdog re-queues them (bounded by `verify_attempts`, max 3). Saving unverified addresses is what produced the 6.4% bounce rate this design replaced.
 
 ### Reliability
@@ -129,8 +129,7 @@ Frontend (prefix `VITE_`):
 Edge Functions (set in Supabase secrets):
 - `GOOGLE_MAPS_API_KEY` — Google Places Text Search + Place Details
 - `ANTHROPIC_API_KEY` — city expansion and location scope in step 1, owner extraction in `owner-lookup` (all `claude-haiku-4-5-20251001`, all via structured outputs). Without it the site-crawl and model-proposal owner strategies are skipped and logged.
-- `APIFY_API_KEY` — actors 1 and 2
-- `VERIFALIA_USERNAME`, `VERIFALIA_PASSWORD` — deliverability verification. **Without these no row can pass the gate** — every candidate is parked `pending_verify`.
+- `APIFY_API_KEY` — actors 1 and 2, and deliverability verification (BounceVerify actor, `_shared/email-verify.ts`). **Without it no row can pass the gate** — every candidate is parked `pending_verify`.
 - `HUNTER_API_KEY` *or* `APOLLO_API_KEY` — optional provider owner lookup (`owner-lookup` stage b). Neither is currently set, so that stage skips and logs a warning; owners come from the site crawl only.
 
 `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` appear in `.env` but **no code reads them** — there are no completion notifications.

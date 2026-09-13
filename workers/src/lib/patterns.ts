@@ -15,10 +15,56 @@ export type PatternName =
   // `mailbox_invalid`, which means the right shape was outside the six.
   | 'lastfirst' | 'first_l' | 'firstlast' | 'f_last'
 
-/** Ordered by how common they are for small owner-operated businesses. */
+/**
+ * Ordered by how common they are for small owner-operated businesses, and
+ * **capped at five** by `MAX_OWNER_GUESSES` below.
+ *
+ * The tail of this list is where the credits went and the mailboxes did not.
+ * `first_last` and `last` are the two rarest shapes for an owner-operated
+ * business, and they are last precisely because they almost never win — so
+ * they are the two the cap drops.
+ */
 export const PATTERN_ORDER: PatternName[] = [
   'first.last', 'first', 'flast', 'firstl', 'f.last', 'first_last', 'last',
 ]
+
+/**
+ * How many guessed addresses a named owner is worth.
+ *
+ * Seven candidates per lead is seven Verifalia credits on every domain that
+ * has no learned pattern, and the measured recovery past the fifth is
+ * negligible. A learned pattern still collapses the whole ladder to one.
+ */
+export const MAX_OWNER_GUESSES = 5
+
+/**
+ * Role mailboxes, for a business whose site publishes no address and whose
+ * owner cannot be named or reached.
+ *
+ * Ordered by how likely a small business is to actually read the inbox.
+ * `info@` and `hello@` are answered; `admin@` and `office@` are frequently
+ * aliases nobody opens, so they sit at the back and get tried only if the
+ * budget survives that far.
+ */
+export const ROLE_ORDER = ['info', 'hello', 'contact', 'office'] as const
+
+/** Role guesses are cheaper evidence than a named mailbox, so fewer of them. */
+export const MAX_ROLE_GUESSES = 4
+
+/**
+ * Candidate role addresses for a domain.
+ *
+ * Deliberately not filtered by `isGenericLocalPart` anywhere downstream: a
+ * generic local part is exactly what this returns, and it is a legitimate
+ * address to a business that publishes no other. What it must never do is
+ * bypass verification — every one of these goes through the verifier like any
+ * other candidate.
+ */
+export function roleLadder(domain: string, max: number = MAX_ROLE_GUESSES): string[] {
+  const d = (domain ?? '').toLowerCase().trim()
+  if (!d || !d.includes('.')) return []
+  return ROLE_ORDER.slice(0, Math.max(0, max)).map(local => `${local}@${d}`)
+}
 
 /**
  * The Phase 4 extras. **Off by default** — set `PATTERN_LADDER_EXTRAS=true`.
@@ -144,6 +190,7 @@ export function candidateLadder(
   first: string, last: string, domain: string,
   knownPattern?: PatternName | null,
   includeExtras = false,
+  max: number = MAX_OWNER_GUESSES,
 ): string[] {
   if (!first || !domain) return []
 
@@ -156,7 +203,10 @@ export function candidateLadder(
   if (knownPattern) push(knownPattern)
   for (const pattern of PATTERN_ORDER) push(pattern)
   if (includeExtras) for (const pattern of EXTRA_PATTERN_ORDER) push(pattern)
-  return out
+  // Capped last rather than inside the loop so a learned pattern always
+  // survives: it occupies slot 0 and pushes the least likely guess off the end,
+  // instead of costing the ladder one of its five.
+  return out.slice(0, max)
 }
 
 /**

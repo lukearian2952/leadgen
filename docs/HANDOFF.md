@@ -208,7 +208,8 @@ After any `.env` edit, confirm the *last* variable still reads.
 | `REGISTRY_REVERSE_STATEWIDE` | `true` | +1 per ~100 niche-scoped; **far more whole-state** — §5.1 |
 | `REGISTRY_MAX_DB_MB` | 20000 | registry-db's own size; a good-neighbour limit, not a plan limit |
 | `STALE_LOCK_MINUTES` | 60 (floor 50) | must exceed the longest job |
-| `VERIFIER` | `verifalia` | port 25 is blocked upstream — §8.1 |
+| `VERIFIER` | `verifalia` → rename to `apify` | port 25 is blocked upstream — §8.1. `verifalia` still boots, as an alias for `apify` — §8.2a |
+| `APIFY_API_KEY` | **must be set** | the paid verifier. Use a fresh key — the v1 key is due for revocation, below |
 | `SERPER_API_KEY` | empty | empty selects SearXNG; setting it selects Serper — §9.1 |
 | `SERP_PROVIDER` | empty | forces `searxng` or `serper`, for an A/B without a code change |
 | `SEARXNG_MIN_QUERY_INTERVAL_MS` | 16700 | ~9 queries per 2 min is what Google CSE tolerates — §9 |
@@ -229,7 +230,10 @@ After any `.env` edit, confirm the *last* variable still reads.
 
 ### Credential hygiene (outstanding)
 `SUPABASE_ACCESS_TOKEN` was pasted into a chat transcript and **should be
-rotated**. v1 keys in a pre-`git init` `.env`: `APIFY_API_KEY` should be revoked;
+rotated**. v1 keys in a pre-`git init` `.env`: `APIFY_API_KEY` should be revoked —
+and since 2026-09-13 email verification runs on `APIFY_API_KEY` in both the
+worker fleet and v1's `owner-lookup`, so put the replacement into the server
+`.env` *and* the Supabase secrets before revoking the old one;
 `OPENAI_API_KEY`, `GEONIX_API_KEY`, `TELEGRAM_*`, `VPS_SCRAPER_*`,
 `GOOGLE_CSE_*` are read by no code and should be revoked rather than rotated.
 
@@ -499,8 +503,9 @@ from those points and delete `SEED_CALIBRATION`.
   before, everything looked outstanding forever.
 - **The unverified-tier monitor now exists.** `campaign:reconcile` raises
   `tiered_rows_unverified` when a campaign finalises with leads in Tier A/B/C
-  that no verifier ever ran on — counting both `verifalia_checks` and
-  `verify_svc_checks`, and excluding `rejected`, which is rejected before
+  that no verifier ever ran on — counting `paid_verifier_checks` (recorded as
+  `verifalia_checks` before 2026-09-13) and `verify_svc_checks`, and excluding
+  `rejected`, which is rejected before
   verification by design. This is the bug that turned out to be worth more than
   the paid provider: 20 rows, 10 of them sendable once actually verified. It
   reads zero across all campaigns as of 2026-08-28.
@@ -512,7 +517,9 @@ from those points and delete `SEED_CALIBRATION`.
   `useAlerts` uses, and that `alerts` is in the `supabase_realtime` publication
   so the banner appears without a reload. `raise_alert` deduped a second firing
   into `occurrences: 2` rather than a second row. `--clear` acknowledges it and
-  deletes the drill campaign.
+  deletes the drill campaign. **Since 2026-09-13 the drill drives
+  `ApifyVerifierProvider` and raises `verifier_payment_required`; it has not
+  been re-run against the live database since that change.**
 - **Playwright** — the brief names it; it needs a browser download and network.
 - **`%SIGN%` matches `DESIGN`**, inflating every niche-scoped slice with design
   firms. Costs storage, not precision (the trigram floor still applies). Worth a
@@ -528,9 +535,9 @@ host-specific; provider-independent; both address families. Hostinger agrees it
 is an upstream IP-specific egress filter. Evidence in
 `docs/hostinger-evidence.txt`.
 
-**Consequence:** `VERIFIER=verifalia`, with **no working fallback**. verify-svc
-cannot cover a Verifalia outage until this changes. Revert to `hybrid` when
-unblocked.
+**Consequence:** `VERIFIER=apify` (formerly `verifalia`), with **no working
+fallback**. verify-svc cannot cover a paid-verifier outage until this changes.
+Revert to `hybrid` when unblocked.
 
 ### 8.2 Verifalia credits
 Was exhausted 2026-08-26 and withheld the Tier A/B figure from two reports.
@@ -539,8 +546,32 @@ unverified.
 
 **The lesson stands even though the block is gone:** `email_status = 'unknown'`
 is the *absence of a verdict*, not a statement about a mailbox, and at a glance
-it is indistinguishable from a genuine "cannot reach". **Check the credit
-balance before concluding anything about a niche's deliverability.**
+it is indistinguishable from a genuine "cannot reach". **Check the verification
+allowance (§8.2a) before concluding anything about a niche's deliverability.**
+
+### 8.2a Verifalia replaced by an Apify actor (2026-09-13)
+Paid verification now runs on BounceVerify (`bounceverify/bounceverify-email-verifier`,
+actor `j4YDbwiXnPFzYeF5w`) through `APIFY_API_KEY` — `workers/src/verify/apify-verifier.ts`
+in the fleet, `supabase/functions/_shared/email-verify.ts` in v1. List price
+$0.89 per 1,000 decided checks plus run compute (~0.11¢ a check all-in).
+
+Contract differences, measured on the live actor rather than read from its README:
+- A run, not a request: start, poll, read the dataset.
+- Catch-all is `status: risky` plus `is_catch_all: true`; the flag drives the tier.
+- A role address on a real mailbox is `valid` with `is_role_based` — not demoted.
+- `unknown` is not charged; `invalid` is.
+- **Inputs it rejects produce no row at all.** A missing row is now `unavailable`
+  (lead parked), never `unknown` (lead tiered Ass unchecked).
+- Account problems arrive as Apify errors: 402 `not-enough-usage-to-run-paid-actor`
+  raises `verifier_payment_required`; 402 `actor-memory-limit-exceeded` is retried,
+  not alerted.
+
+**Not yet measured:** agreement with Verifalia, and the tier mix it produces. The
+Microsoft rule in `assignTier` was calibrated on Verifalia, which called Exchange
+Online domains Deliverable and never catch-all. BounceVerify flagged a
+Microsoft-hosted test domain (github.com) as catch-all, which lands such leads
+in Risky rather than Gold/Meh. Re-measure sendable yield on the first campaign
+before comparing it with earlier figures.
 
 ### 8.3 Decodo traffic limit
 Exhausted once mid-phase, which invalidated a measurement and cost several

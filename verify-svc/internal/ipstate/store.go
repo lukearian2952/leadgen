@@ -169,7 +169,7 @@ func (s *Store) Load(ctx context.Context, ips []string) ([]Record, error) {
 // Decision is the outcome of picking an IP.
 type Decision struct {
 	IP         string
-	AllCooling bool // every IP is blocked — caller should fall back to Verifalia
+	AllCooling bool // every IP is blocked — caller should fall back to the paid verifier
 	AllAtCap   bool // healthy but hourly-exhausted — waiting fixes this
 }
 
