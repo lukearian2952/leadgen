@@ -160,11 +160,14 @@ export class PlacesSource {
 
   private async textSearch(query: string, pageToken?: string): Promise<TextSearchResponse> {
     return withRetry(async () => {
-      const params = new URLSearchParams({ key: this.apiKey })
-      // A page token supersedes the query entirely; sending both is what
-      // Google's docs warn returns the first page again.
+      // The query goes on every request, page tokens included. Sent alone, a
+      // page token is refused with INVALID_REQUEST however long we wait —
+      // measured 2026-09-13 at 3, 6 and 12 seconds — while query + pagetoken
+      // returns the next 20 with no overlap. This used to send the token alone,
+      // on the belief that both together repeat page 1; that was never run
+      // against the live API, and it failed every city of the first campaign.
+      const params = new URLSearchParams({ key: this.apiKey, query })
       if (pageToken) params.set('pagetoken', pageToken)
-      else params.set('query', query)
 
       const res = await httpFetch(`${BASE}/textsearch/json?${params}`, {
         signal: AbortSignal.timeout(20_000),
@@ -225,7 +228,21 @@ export class PlacesSource {
     while (pages < MAX_PAGES) {
       if (pageToken) await new Promise(r => setTimeout(r, PAGE_TOKEN_DELAY_MS))
 
-      const page = await this.textSearch(query, pageToken)
+      let page: TextSearchResponse
+      try {
+        page = await this.textSearch(query, pageToken)
+      } catch (err) {
+        // Page 1 failing is the city failing, and the caller reports that. A
+        // later page failing is not: the businesses already fetched are real
+        // and their details were paid for. Throwing here discarded all of them,
+        // which is how 36 cities returned nothing when only page 2 was refused.
+        if (!pageToken) throw err
+        truncated = true
+        this.logger.warn('places: a later page failed — keeping the pages already fetched', {
+          query, pages, kept: businesses.length, err: (err as Error).message,
+        })
+        break
+      }
       textSearchCalls++
       pages++
       status = page.status
