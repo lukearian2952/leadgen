@@ -418,7 +418,7 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
       } else {
         await db.query(
           `update leads set crawl_done = true, enrich_done = true,
-                            tier = 'rejected', reject_reason = $2 where id = $1`,
+                            tier = 'Ass', reject_reason = $2 where id = $1`,
           [leadRows[0].id, b.website ? 'junk_domain' : 'no_website'])
       }
     }

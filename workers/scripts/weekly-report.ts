@@ -114,7 +114,7 @@ async function health(): Promise<string> {
   // a bug, not a result — 10% of Tier C was in this state on 2026-08-28.
   const { rows: [unver] } = await db.query<{ n: string }>(
     `select count(*) n from leads l
-      where l.tier in ('A','B','C')
+      where l.tier in ('Gold','Meh','Risky')
         and not exists (
           select 1 from job_runs j
            where j.lead_id = l.id and j.stage = 'enrich:lead'
