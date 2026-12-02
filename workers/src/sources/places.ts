@@ -1,8 +1,8 @@
-// Google Places API — the official route, in place of the gosom scraper.
+// Google Places API (New) — the official route, in place of the gosom scraper.
 //
 // What changes, and why it is worth paying for:
 //
-//   * **Pagination is authoritative.** `next_page_token` is Google telling us
+//   * **Pagination is authoritative.** `nextPageToken` is Google telling us
 //     there is more; its absence is Google telling us there is not. The scraper
 //     had no equivalent — a thin result was indistinguishable from a blocked
 //     one, which is how a 48-query statewide run returned 8 rows and looked
@@ -15,82 +15,78 @@
 //     against Place types and had to be loosened to a keyword match to cope
 //     with the scraper's single free-text category. It can be strict again.
 //
-// The cost is real and per-request: Text Search and Place Details are billed
-// separately, so `estimateCents` is reported through the same spend ledger as
-// every other source.
+// Why the New API and not the legacy one: legacy Places cannot be enabled on a
+// Cloud project created after March 2025, and discovery moved to a fresh
+// project on 2026-09-14 after the old one started refusing every request.
+//
+// One Text Search request now returns everything the row needs — website,
+// phone, address components, types — so there is no Place Details call per
+// business. The legacy client bought one per result, which made a 20-result
+// page cost ~37¢; it is one request now.
 
 import { httpFetch } from '../net.js'
 import type { Logger } from '../logger.js'
 import type { MapsBusiness } from './maps.js'
 
-const BASE = 'https://maps.googleapis.com/maps/api/place'
+const SEARCH_URL = 'https://places.googleapis.com/v1/places:searchText'
 
 /**
- * Place Details fields, kept to exactly what the filters and the row need.
+ * The response fields we pay for.
  *
- * Billing is per field *group*, so an unused field is not free. `types` and
- * `address_components` are what the niche and geo filters run on; without them
- * a "Wellness New York" run returns Troy MI and the nail bar next door.
+ * Billing is by the most expensive field in the mask, and `websiteUri`,
+ * `nationalPhoneNumber`, `rating` and `userRatingCount` put this request in the
+ * Enterprise tier. That is still far cheaper than the Details call per result it
+ * replaces. `types` and `addressComponents` are what the niche and geo filters
+ * run on; without them a "Wellness New York" run returns Troy MI and the nail
+ * bar next door.
  */
-const DETAIL_FIELDS = [
-  'name', 'formatted_phone_number', 'website', 'url',
-  'formatted_address', 'address_components', 'types',
-  'business_status', 'user_ratings_total', 'rating', 'geometry/location',
+const FIELD_MASK = [
+  'places.id', 'places.displayName', 'places.formattedAddress',
+  'places.addressComponents', 'places.types', 'places.businessStatus',
+  'places.nationalPhoneNumber', 'places.websiteUri', 'places.googleMapsUri',
+  'places.location', 'places.rating', 'places.userRatingCount',
+  'nextPageToken',
 ].join(',')
 
-/** Google's published list prices, in cents per request. */
-export const TEXT_SEARCH_CENTS = 3.2
-export const PLACE_DETAILS_CENTS = 1.7
+/** Google's list price for Text Search Enterprise, in cents per request. */
+export const TEXT_SEARCH_CENTS = 3.5
 
 /**
- * Google issues the next page token before the page is queryable. Asking too
- * soon returns INVALID_REQUEST rather than an error worth retrying, so this is
- * a required wait and not a politeness delay.
+ * A short wait before asking for the next page. The legacy API refused a token
+ * used too soon; kept as cheap insurance rather than a measured requirement.
  */
 const PAGE_TOKEN_DELAY_MS = 2100
 
 /** Text Search returns at most 3 pages of 20. */
 const MAX_PAGES = 3
+const PAGE_SIZE = 20
 
-interface TextSearchResult {
-  place_id?: string
-  name?: string
-  formatted_address?: string
+interface NewPlace {
+  id?: string
+  displayName?: { text?: string }
+  formattedAddress?: string
+  addressComponents?: Array<{ longText?: string; shortText?: string; types?: string[] }>
   types?: string[]
-  business_status?: string
-  user_ratings_total?: number
+  businessStatus?: string
+  nationalPhoneNumber?: string
+  websiteUri?: string
+  googleMapsUri?: string
+  location?: { latitude?: number; longitude?: number }
   rating?: number
-  geometry?: { location?: { lat?: number; lng?: number } }
+  userRatingCount?: number
 }
 
-interface TextSearchResponse {
-  status: string
-  results?: TextSearchResult[]
-  next_page_token?: string
-  error_message?: string
-}
-
-interface PlaceDetails {
-  name?: string
-  formatted_phone_number?: string
-  website?: string
-  url?: string
-  formatted_address?: string
-  address_components?: Array<{ long_name?: string; short_name?: string; types?: string[] }>
-  types?: string[]
-  business_status?: string
-  user_ratings_total?: number
-  rating?: number
-  geometry?: { location?: { lat?: number; lng?: number } }
+interface SearchTextResponse {
+  places?: NewPlace[]
+  nextPageToken?: string
 }
 
 /**
- * A status that will not improve on retry.
- *
- * `ZERO_RESULTS` is an answer, not a failure — a city with no med spas is a
- * fact about the city. Retrying it burns quota to be told the same thing.
+ * An error Google will give again on retry — a bad key, a disabled API, an IP
+ * or billing refusal, a malformed request. Retrying these four times only
+ * delays the report by half a minute.
  */
-const TERMINAL = new Set(['OK', 'ZERO_RESULTS', 'NOT_FOUND'])
+class PlacesRefusal extends Error {}
 
 async function withRetry<T>(
   fn: () => Promise<T>, logger: Logger, label: string, maxRetries = 4, baseDelay = 2000,
@@ -101,10 +97,8 @@ async function withRetry<T>(
       return await fn()
     } catch (err) {
       lastErr = err
+      if (err instanceof PlacesRefusal) throw err
       const msg = (err as Error).message ?? ''
-      // A key problem is not transient and retrying it four times just delays
-      // the report by half a minute.
-      if (msg.includes('REQUEST_DENIED') || msg.includes('INVALID_REQUEST')) throw err
       if (attempt < maxRetries) {
         const wait = baseDelay * 2 ** attempt + Math.random() * 500
         logger.warn(`${label} failed, retrying`, { attempt: attempt + 1, err: msg, waitMs: Math.round(wait) })
@@ -115,12 +109,12 @@ async function withRetry<T>(
   throw lastErr
 }
 
-function componentFacts(details: PlaceDetails): {
+function componentFacts(place: NewPlace): {
   street: string; city: string; state: string; postalCode: string; country: string
 } {
   const get = (type: string, short = false) => {
-    const c = (details.address_components ?? []).find(x => (x.types ?? []).includes(type))
-    return (short ? c?.short_name : c?.long_name) ?? ''
+    const c = (place.addressComponents ?? []).find(x => (x.types ?? []).includes(type))
+    return (short ? c?.shortText : c?.longText) ?? ''
   }
   const streetNumber = get('street_number')
   const route = get('route')
@@ -139,12 +133,13 @@ export interface SearchOutcome {
   /** Pages actually fetched. 3 means Google had more than it would hand over. */
   pages: number
   /**
-   * True when the last page still carried a `next_page_token` — i.e. the city
+   * True when the last page still carried a `nextPageToken` — i.e. the city
    * has more businesses than Text Search will return for this query, so a
    * thinner query would find more of them.
    */
   truncated: boolean
   textSearchCalls: number
+  /** Always 0 on the New API; kept so the job's ledger shape is unchanged. */
   detailCalls: number
   costCents: number
   status: string
@@ -158,60 +153,42 @@ export class PlacesSource {
 
   get configured(): boolean { return Boolean(this.apiKey) }
 
-  private async textSearch(query: string, pageToken?: string): Promise<TextSearchResponse> {
+  private async textSearch(query: string, pageToken?: string): Promise<SearchTextResponse> {
     return withRetry(async () => {
-      // The query goes on every request, page tokens included. Sent alone, a
-      // page token is refused with INVALID_REQUEST however long we wait —
-      // measured 2026-09-13 at 3, 6 and 12 seconds — while query + pagetoken
-      // returns the next 20 with no overlap. This used to send the token alone,
-      // on the belief that both together repeat page 1; that was never run
-      // against the live API, and it failed every city of the first campaign.
-      const params = new URLSearchParams({ key: this.apiKey, query })
-      if (pageToken) params.set('pagetoken', pageToken)
+      // The query goes on every request, page tokens included — Google requires
+      // every other parameter of a paged request to match the first one.
+      const body: Record<string, unknown> = { textQuery: query, pageSize: PAGE_SIZE }
+      if (pageToken) body.pageToken = pageToken
 
-      const res = await httpFetch(`${BASE}/textsearch/json?${params}`, {
+      const res = await httpFetch(SEARCH_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': this.apiKey,
+          'X-Goog-FieldMask': FIELD_MASK,
+        },
+        body: JSON.stringify(body),
         signal: AbortSignal.timeout(20_000),
       })
-      if (!res.ok) throw new Error(`Places text search HTTP ${res.status}`)
-      const data = await res.json() as TextSearchResponse
-      if (!TERMINAL.has(data.status)) {
-        throw new Error(`${data.status}: ${data.error_message ?? ''}`)
-      }
-      return data
-    }, this.logger, 'places:textsearch')
-  }
 
-  private async details(placeId: string): Promise<PlaceDetails | null> {
-    try {
-      return await withRetry(async () => {
-        const params = new URLSearchParams({
-          place_id: placeId, fields: DETAIL_FIELDS, key: this.apiKey,
-        })
-        const res = await httpFetch(`${BASE}/details/json?${params}`, {
-          signal: AbortSignal.timeout(15_000),
-        })
-        if (!res.ok) throw new Error(`Place details HTTP ${res.status}`)
-        const data = await res.json() as { status: string; result?: PlaceDetails; error_message?: string }
-        if (!TERMINAL.has(data.status)) {
-          throw new Error(`${data.status}: ${data.error_message ?? ''}`)
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({})) as {
+          error?: { status?: string; message?: string }
         }
-        return data.result ?? null
-      }, this.logger, 'places:details', 3, 1500)
-    } catch (err) {
-      // One unreachable detail record must not abandon the city. The row is
-      // dropped rather than inserted half-built, because a lead with no website
-      // and no address cannot be filtered or enriched anyway.
-      this.logger.warn('place details failed — dropping this result', {
-        placeId, err: (err as Error).message,
-      })
-      return null
-    }
+        const msg = `${data.error?.status ?? `HTTP ${res.status}`}: ${data.error?.message ?? ''}`
+        // 429 and 5xx are worth another try; every other 4xx is a refusal that
+        // will read the same next time.
+        if (res.status === 429 || res.status >= 500) throw new Error(msg)
+        throw new PlacesRefusal(msg)
+      }
+      return await res.json() as SearchTextResponse
+    }, this.logger, 'places:textsearch')
   }
 
   /**
    * Every business Google will return for one query.
    *
-   * Pagination is the whole contract: keep asking while a `next_page_token`
+   * Pagination is the whole contract: keep asking while a `nextPageToken`
    * comes back, stop the moment one does not. No token is Google saying that
    * is all there is for this query in this city — not a hint to search harder.
    */
@@ -221,21 +198,20 @@ export class PlacesSource {
     let pageToken: string | undefined
     let pages = 0
     let textSearchCalls = 0
-    let detailCalls = 0
     let truncated = false
     let status = 'OK'
 
     while (pages < MAX_PAGES) {
       if (pageToken) await new Promise(r => setTimeout(r, PAGE_TOKEN_DELAY_MS))
 
-      let page: TextSearchResponse
+      let page: SearchTextResponse
       try {
         page = await this.textSearch(query, pageToken)
       } catch (err) {
         // Page 1 failing is the city failing, and the caller reports that. A
         // later page failing is not: the businesses already fetched are real
-        // and their details were paid for. Throwing here discarded all of them,
-        // which is how 36 cities returned nothing when only page 2 was refused.
+        // and were paid for. Throwing here discarded all of them, which is how
+        // 36 cities returned nothing when only page 2 was refused.
         if (!pageToken) throw err
         truncated = true
         this.logger.warn('places: a later page failed — keeping the pages already fetched', {
@@ -245,57 +221,50 @@ export class PlacesSource {
       }
       textSearchCalls++
       pages++
-      status = page.status
 
-      if (page.status === 'ZERO_RESULTS') break
+      const results = page.places ?? []
+      // The New API answers a query with no matches with an empty body rather
+      // than a ZERO_RESULTS status.
+      status = results.length ? 'OK' : 'ZERO_RESULTS'
+      if (!results.length) break
 
-      for (const result of page.results ?? []) {
+      for (const p of results) {
         if (businesses.length >= max) break
-        const placeId = result.place_id
-        if (!placeId) continue
+        if (!p.id) continue
+        if (p.businessStatus && p.businessStatus !== 'OPERATIONAL') continue
 
-        // Closed businesses are dropped before their detail record is bought:
-        // Text Search already carries `business_status`, so paying for the
-        // details of a permanently closed shop is spend with no possible use.
-        if (result.business_status && result.business_status !== 'OPERATIONAL') continue
-
-        const d = await this.details(placeId)
-        detailCalls++
-        if (!d) continue
-        if (d.business_status && d.business_status !== 'OPERATIONAL') continue
-
-        const facts = componentFacts(d)
-        const loc = d.geometry?.location ?? result.geometry?.location
+        const facts = componentFacts(p)
+        const types = p.types ?? []
 
         businesses.push({
-          name: d.name ?? result.name ?? '',
-          category: (d.types ?? result.types ?? [])[0] ?? '',
-          website: d.website ?? '',
-          phone: d.formatted_phone_number ?? '',
-          address: d.formatted_address ?? result.formatted_address ?? '',
+          name: p.displayName?.text ?? '',
+          category: types[0] ?? '',
+          website: p.websiteUri ?? '',
+          phone: p.nationalPhoneNumber ?? '',
+          address: p.formattedAddress ?? '',
           street: facts.street,
           city: facts.city,
           state: facts.state,
           postalCode: facts.postalCode,
           country: facts.country,
-          placeId,
-          latitude: loc?.lat ?? null,
-          longitude: loc?.lng ?? null,
-          rating: d.rating ?? result.rating ?? null,
-          reviewCount: d.user_ratings_total ?? result.user_ratings_total ?? 0,
+          placeId: p.id,
+          latitude: p.location?.latitude ?? null,
+          longitude: p.location?.longitude ?? null,
+          rating: p.rating ?? null,
+          reviewCount: p.userRatingCount ?? 0,
           // The Places API returns no email and no owner. Both were always
           // unverified hints from the scraper anyway; the crawl finds addresses
           // properly and `registry:match` finds owners properly.
           emails: [],
           owner: '',
-          link: d.url ?? '',
+          link: p.googleMapsUri ?? '',
           // Carried through so the niche filter can run on the full type list
           // rather than the single category string the scraper used to give.
-          placeTypes: d.types ?? result.types ?? [],
+          placeTypes: types,
         })
       }
 
-      pageToken = page.next_page_token
+      pageToken = page.nextPageToken
       if (!pageToken) break
       if (businesses.length >= max) { truncated = true; break }
       if (pages >= MAX_PAGES) { truncated = true; break }
@@ -306,9 +275,9 @@ export class PlacesSource {
       pages,
       truncated,
       textSearchCalls,
-      detailCalls,
+      detailCalls: 0,
       status,
-      costCents: textSearchCalls * TEXT_SEARCH_CENTS + detailCalls * PLACE_DETAILS_CENTS,
+      costCents: textSearchCalls * TEXT_SEARCH_CENTS,
     }
   }
 }

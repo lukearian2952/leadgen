@@ -258,7 +258,8 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     if (queryErrors === queries.length && queries.length > 0) {
       throw new Error(
         `every Places query failed (${queryErrors}/${queries.length}) — check ` +
-        `GOOGLE_PLACES_API_KEY, its API restrictions and the project's billing`)
+        `GOOGLE_PLACES_API_KEY, that Places API (New) is enabled on its project, ` +
+        `its IP and API restrictions, and the project's billing`)
     }
 
     // No proxy bytes and no model tokens: the official API is a plain keyed
