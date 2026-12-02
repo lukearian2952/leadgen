@@ -28,7 +28,9 @@ import type { Task } from 'graphile-worker'
 import type { Pool } from 'pg'
 import { wrapTask, jobKey, type JobContext } from './wrap.js'
 import { requireRegistryDb, type TaskDeps } from './index.js'
-import { adapterFor, upsertEntities, type IngestScope } from '../sources/registry/index.js'
+import {
+  adapterFor, upsertEntities, SUPPORTED_STATES, type IngestScope,
+} from '../sources/registry/index.js'
 import type { RegistryOfficer } from '../sources/registry/types.js'
 import { distinctiveTokens } from '../lib/normalise.js'
 import { longIslandCounty } from '../lib/long-island.js'
@@ -545,6 +547,22 @@ async function resolveCounty(
   return ''
 }
 
+/** Does a state registry adapter exist for this state? */
+export function registryCovers(stateCode: string): boolean {
+  return (SUPPORTED_STATES as readonly string[]).includes(normaliseState(stateCode))
+}
+
+/**
+ * Should this lead get a SERP owner lookup?
+ *
+ * See `finishStage` for the reasoning. In short: the per-niche flag says
+ * whether SERP beats a registry, and outside the five adapter states there is
+ * no registry for it to beat.
+ */
+export function shouldRunSerp(niche: string, leadState: string): boolean {
+  return resolveNicheFilter(niche).serp || !registryCovers(leadState)
+}
+
 function normaliseState(raw: string): string {
   const s = (raw ?? '').trim().toUpperCase()
   if (/^[A-Z]{2}$/.test(s)) return s
@@ -561,14 +579,43 @@ async function finishStage(
 ): Promise<void> {
   const decision = await applyNameDecision(db, leadId)
 
-  // SERP is per-niche now. On brick-and-mortar it produced 2 names across 254
+  // SERP is per-niche. On brick-and-mortar it produced 2 names across 254
   // businesses while costing a Haiku call and two searches each; on unmatched
   // (online/SaaS) niches it is the source that works.
   const { rows: [c] } = await db.query<{ niche: string }>(
     `select niche from campaigns where id = $1`, [campaignId])
-  const serpEnabled = resolveNicheFilter(c?.niche ?? '').serp
+  const byNiche = resolveNicheFilter(c?.niche ?? '').serp
+
+  // ── …but only inside a registry state ──────────────────────────────────────
+  //
+  // That 2-in-254 measurement was taken entirely in New York, on Long Island
+  // runs where the registry had already named most of the businesses SERP was
+  // being asked about. It measured SERP's value *on top of a registry*, and the
+  // honest conclusion from it is "SERP adds nothing a registry already gives
+  // you" — not "SERP finds nothing".
+  //
+  // Outside the five states with an adapter there is no registry to add to, and
+  // the site crawl is the only remaining source. The consequence is in the
+  // data: businesses named, by state — FL 66%, NY 48%, CO 45%, against CA 15%,
+  // IL 14%, NC 10%. `no_owner_first_name` is 60% of every rejection this
+  // pipeline writes, and it is overwhelmingly the uncovered states writing it.
+  //
+  // A lead with no state at all is treated as uncovered for the same reason: no
+  // registry can be selected for it either.
+  //
+  // This is not a blanket spend increase. `serpWouldHelp` below still admits
+  // only leads with no usable name — precisely the ones that are otherwise
+  // rejected — so the call is bought exactly where it is the last option.
+  const { rows: [l] } = await db.query<{ state: string }>(
+    `select state from leads where id = $1`, [leadId])
+  const leadState = normaliseState(l?.state ?? '')
+  const serpEnabled = shouldRunSerp(c?.niche ?? '', l?.state ?? '')
 
   if (serpEnabled && serpWouldHelp(decision)) {
+    ctx.logger.info('serp:owner queued', {
+      leadId, byNiche, leadState: leadState || '(unknown)',
+      registryCovers: registryCovers(leadState),
+    })
     await ctx.helpers.addJob('serp:owner', { campaignId, leadId },
       { jobKey: jobKey('serp:owner', campaignId, leadId), maxAttempts: 2 })
     return

@@ -27,16 +27,19 @@ the server; the next deploy silently reverts it.
 ### 1.1 Before you start
 
 ```bash
-# Verification credits. Without these NOTHING reaches Tier A — every candidate
-# parks unverified and the campaign looks like a dead niche.
-curl -s -u "$VERIFALIA_USERNAME:$VERIFALIA_PASSWORD" \
-  https://api.verifalia.com/v2.6/credits/balance
+# Verification allowance. Without it NOTHING reaches Tier A — every candidate
+# parks unverified and the campaign looks like a dead niche. Compare
+# current.monthlyUsageUsd with limits.maxMonthlyUsageUsd. The limit is
+# account-wide: anything else on this Apify account spends from it too.
+curl -s -H "Authorization: Bearer $APIFY_API_KEY" \
+  https://api.apify.com/v2/users/me/limits
 ```
 
-**Budget ~6 credits per named lead.** The pattern ladder verifies six candidate
-addresses per person. A 1,000-business run at a 25% naming rate is ~1,500
-credits. Check first — a run that exhausts credits partway produces rows that
-are indistinguishable from undeliverable ones at a glance, and that mistake has
+**Budget up to ~6 checks per named lead, ~0.11¢ each.** The pattern ladder
+verifies up to six candidate addresses per person. A 1,000-business run at a 25%
+naming rate is ~1,500 checks, about $1.65. Check first — a run that exhausts the
+allowance partway parks its remaining leads unverified, and a niche measured in
+that state looks undeliverable when it is only unmeasured. That mistake has
 already cost this project two reports.
 
 ```bash
@@ -119,6 +122,10 @@ a named owner on a catch-all domain, or an owner-named freemail address. There
 is no proof that specific mailbox exists. Segment it away from Tier A in any
 send; merging them is how you get a bounce rate.
 
+The CSV does **not** segment them. **Send to MailForge** (§2.2b) does, and puts
+catch-all rows in their own list automatically — prefer it over exporting and
+splitting by hand.
+
 `exports/` is gitignored, holds customer records, and **is backed up nowhere**.
 Treat a CSV there as the only copy.
 
@@ -126,16 +133,60 @@ Treat a CSV there as the only copy.
 
 ## 2. The dashboards
 
-### 2.1 Campaign list — `/`
-Every campaign, status, and yield. The **preflight census** number shows here:
-what share of businesses in a niche publish a personal address on their own
-site. It is a comparison *between niches*, not a prediction — the predictive
-band was dropped because it returned the same answer for all five niches
-measured. Treat a high census as "worth trying before the others", nothing more.
+**The UI now lives in MailForge.** As of 2026-08-29 the React app in this repo's
+`src/` is deprecated and is not deployed — see `src/README.md`. Open MailForge
+and click **Lead Gen** in the sidebar. Everything below is that tab.
 
-### 2.2 Campaign detail — `/campaign/:id`
-The funnel, per-tier counts, the live log, and **the alert banner** (§6). Leads
+MailForge talks to this Supabase project through a second Supabase client with
+its own anon key. Two projects means two auth realms, so the Lead Gen tab asks
+for a Lead Gen sign-in the first time it is opened, and keeps that session
+separately from MailForge's. Signing out of one does not sign you out of the
+other.
+
+**Nothing about the backend changed.** The worker fleet, this Supabase project,
+registry-db and the crons are untouched. The rest of this document, `RUNBOOK.md`
+and `HANDOFF.md` are unaffected.
+
+### 2.1 Campaign list — MailForge `/leadgen`
+Every campaign, status, and yield. The **preflight census** number shows on the
+campaign builder: what share of businesses in a niche publish a personal address
+on their own site. It is a comparison *between niches*, not a prediction — the
+predictive band was dropped because it returned the same answer for all five
+niches measured. Treat a high census as "worth trying before the others",
+nothing more.
+
+### 2.2 Campaign detail — MailForge `/leadgen/campaigns/:id`
+The stage funnel, per-tier counts, per-source naming yield, reject reasons, a
+per-lead evidence drawer, the live log, and **the alert banner** (§6). Leads
 stream in over Realtime; no refresh needed.
+
+### 2.2a Jobs & Ops — MailForge `/leadgen/ops`
+Every job your campaigns ran, rolled up by stage with durations and cost, plus
+dead letters and proxy traffic. **Four things it deliberately does not show,
+because a browser cannot reach them** — the page lists them with the command
+that does: queue depth (`graphile_worker` is not an exposed schema), worker
+health (`/healthz` is loopback-only), registry freshness (registry-db is not in
+Supabase), and the verification allowance (needs an Apify key a browser must
+not hold). Use §2.3 and §1.1 for those.
+
+**Dead-letter requeue is still not a button** (HANDOFF §7.5) — the ops page is
+read-only about dead letters and says so. Requeue from the fleet.
+
+### 2.2b Send to MailForge — on any finished campaign
+Turns the campaign into MailForge lead lists directly, mapping owner name,
+business, email, phone, website and city. Three rules it enforces, and they are
+not optional:
+
+- **Only Tier A and Tier B cross. Tier C never does** — it names a person with
+  no address that reaches them.
+- **Catch-all rows always land in a separate list suffixed "(catch-all)"**, never
+  mixed into the main one. §1.6 says to segment Tier B away from Tier A in any
+  send; this is that rule enforced instead of remembered.
+- Addresses already in a MailForge list, or on its suppression list, are skipped —
+  and the counts are shown **before** you confirm.
+
+### 2.2c Exports — MailForge `/leadgen/exports`
+The same two CSVs as §1.6, for every finished campaign in one place.
 
 ### 2.3 Worker health — `:9100/healthz` and `:9100/metrics`
 Every worker serves both on `METRICS_PORT`, loopback only. `/metrics` is
@@ -262,11 +313,15 @@ like it worked and produces nothing.
 
 | alert | means | do |
 |---|---|---|
-| **Verifalia is out of credits** (`verifalia_payment_required`) | HTTP 402. **There is no fallback** — port 25 is blocked upstream, so verify-svc cannot cover an outage | Top up, then re-run `enrich:lead` for affected leads. Everything since the alert is unverified, not undeliverable |
-| **Verifalia rejected our credentials** (`verifalia_unauthorized`) | HTTP 401 | Fix `VERIFALIA_USERNAME` / `VERIFALIA_PASSWORD`, re-run affected leads |
+| **The email verifier cannot run — Apify account is out of usage** (`verifier_payment_required`) | Apify answered HTTP 402: prepaid usage gone, or the monthly usage limit reached. **There is no fallback** — port 25 is blocked upstream, so verify-svc cannot cover an outage. Affected leads are parked `pending_verify`, not tiered | Raise the limit or top up, then re-run `enrich:lead` for affected leads. Everything since the alert is unverified, not undeliverable |
+| **The email verifier rejected our Apify credentials** (`verifier_unauthorized`) | HTTP 401/403 | Fix `APIFY_API_KEY`, re-run affected leads |
 | **Some leads were tiered without being verified** (`tiered_rows_unverified`) | Leads reached Tier A/B/C with **zero verification checks** — assumed, not judged | **The yield figures are not trustworthy.** Re-run `enrich:lead` for the campaign before exporting or quoting it |
 | **All verification IPs are cooling** (`verifier_all_ips_cooling`) | verify-svc's IPs are rate-limited by the far end | Wait. Repeated firing means the send reputation needs attention |
 | **No verifier is available** (`no_verifier_available`) | Nothing can verify at all | Nothing will reach Tier A until it is fixed. Stop and fix |
+
+`verifalia_payment_required` and `verifalia_unauthorized` are the names the first
+two had before Verifalia was replaced on 2026-09-13. Nothing raises them any
+more; one still open is old and can be acknowledged.
 
 `tiered_rows_unverified` is the one that was added last and the one that found
 the most. **10% of Tier C had never been verified**; re-running those rows
@@ -287,8 +342,8 @@ docker compose ps                                   # 13 up
 psql "$DATABASE_URL" -c "select count(*) from cron.job"          # 0
 psql "$DATABASE_URL" -c "select count(*) from dead_letter
   where requeued_at is null and resolution is null"              # outstanding only
-curl -s -u "$VERIFALIA_USERNAME:$VERIFALIA_PASSWORD" \
-  https://api.verifalia.com/v2.6/credits/balance
+curl -s -H "Authorization: Bearer $APIFY_API_KEY" \
+  https://api.apify.com/v2/users/me/limits          # verification allowance
 df -h /                                             # registry-db grows
 ```
 
@@ -309,7 +364,7 @@ with no indication.
 `scripts/weekly-report.ts` runs **Monday 08:00 UTC** and writes a dated markdown
 file to `docs/REPORTS/weekly/`. It reports inventory by niche, spend, campaign
 activity, fleet and queue health, registry coverage, outstanding dead letters,
-open alerts, and the Verifalia balance — and it flags anything that needs a
+open alerts, and the remaining Apify usage allowance — and it flags anything that needs a
 human.
 
 ```bash

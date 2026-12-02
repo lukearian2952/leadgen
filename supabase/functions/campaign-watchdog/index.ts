@@ -11,7 +11,7 @@ const STALE_MINUTES = 5
 // timeout, which is how a single hung run stalls a campaign indefinitely.
 const RUN_HARD_CAP_MINUTES = 45
 
-// Verifalia can fail transiently. Rows parked as pending_verify get this many
+// Email verification can fail transiently. Rows parked as pending_verify get this many
 // attempts before the gate rejects them for good — a bounded retry, so a
 // permanently unverifiable address cannot cycle forever.
 const MAX_VERIFY_ATTEMPTS = 3
@@ -86,7 +86,7 @@ function redeliverWebhook(
 }
 
 /**
- * Re-queue rows whose mailbox never got a Verifalia verdict.
+ * Re-queue rows whose mailbox never got a verification verdict.
  *
  * Owner-lookup skips the crawl and both model calls for a lead that already has
  * a name, so re-running it for these rows re-derives the same candidate

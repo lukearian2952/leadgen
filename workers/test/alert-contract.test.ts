@@ -4,7 +4,7 @@
 // `alerts.ts` says "Stable strings — the UI matches on them", and the UI does:
 // AlertBanner keeps a TITLES map keyed on exactly those strings and falls back
 // to printing the raw kind. So a worker raising a kind the banner has never
-// heard of does not fail — it renders `verifalia_payment_required` at the user
+// heard of does not fail — it renders `verifier_payment_required` at the user
 // in place of a sentence, which is the kind of thing nobody notices until the
 // one time the alert fires for real.
 //
@@ -18,8 +18,9 @@ import { describe, it, expect } from 'vitest'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
-  ALERT_VERIFALIA_PAYMENT, ALERT_VERIFALIA_AUTH,
+  ALERT_VERIFIER_PAYMENT, ALERT_VERIFIER_AUTH,
   ALERT_VERIFIER_COOLING, ALERT_NO_VERIFIER, ALERT_UNVERIFIED_TIERED,
+  ALERT_NO_REGISTRY_COVERAGE,
 } from '../src/verify/alerts.js'
 
 // Read, not imported: an import would cross this package's rootDir the way
@@ -34,12 +35,21 @@ const banner = existsSync(BANNER) ? readFileSync(BANNER, 'utf8') : null
 const withBanner = banner ? describe : describe.skip
 
 const KINDS = {
-  ALERT_VERIFALIA_PAYMENT, ALERT_VERIFALIA_AUTH,
+  ALERT_VERIFIER_PAYMENT, ALERT_VERIFIER_AUTH,
   ALERT_VERIFIER_COOLING, ALERT_NO_VERIFIER, ALERT_UNVERIFIED_TIERED,
+  ALERT_NO_REGISTRY_COVERAGE,
 }
 
 withBanner('every alert kind the workers raise has a human title', () => {
   it.each(Object.entries(KINDS))('%s', (_name, kind) => {
+    expect(banner!).toContain(`${kind}:`)
+  })
+})
+
+withBanner('alerts opened before Verifalia was replaced', () => {
+  // Nothing raises these any more, but an alert stays open until someone
+  // acknowledges it, and those rows still need to read as sentences.
+  it.each(['verifalia_payment_required', 'verifalia_unauthorized'])('%s keeps its title', kind => {
     expect(banner!).toContain(`${kind}:`)
   })
 })
@@ -53,17 +63,17 @@ withBanner('every severity the workers send has a style', () => {
 })
 
 withBanner('the drilled 402 row', () => {
-  // Exactly what scripts/alert-402-drill.ts produced against a stubbed 402,
+  // The row scripts/alert-402-drill.ts produces against a stubbed Apify 402,
   // through the real provider and the real PgAlertSink.
   const row = {
-    kind: ALERT_VERIFALIA_PAYMENT,
+    kind: ALERT_VERIFIER_PAYMENT,
     severity: 'error' as const,
     occurrences: 2,
     detail: { http_status: 402, addresses_pending: 2 },
   }
 
   it('is a kind the banner titles', () => {
-    expect(banner!).toContain(`${row.kind}: 'Verifalia is out of credits'`)
+    expect(banner!).toContain(`${row.kind}: 'The email verifier cannot run — Apify account is out of usage'`)
   })
 
   it('is a severity the banner styles, and the loudest one', () => {

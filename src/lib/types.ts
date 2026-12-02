@@ -27,7 +27,7 @@ export const TIER_LABEL: Record<Tier, string> = {
 }
 
 export const TIER_DESCRIPTION: Record<Tier, string> = {
-  A: 'An owner-grade name and a mailbox Verifalia classified exactly Deliverable. Send to these.',
+  A: 'An owner-grade name and a mailbox the verifier classified exactly Deliverable. Send to these.',
   B: 'Sendable, but the caveat is real: either the domain is catch-all, so the ' +
      'address cannot be individually confirmed, or it is a freemail address the ' +
      'business genuinely runs on. Expect a higher bounce rate than Tier A.',
@@ -92,7 +92,8 @@ export interface Lead {
   company_size: string
   // deliverability
   email: string        // general inbox — never used for owner outreach
-  email_status: string // Verifalia classification of owner_email
+  email_status: string // verifier classification of owner_email
+  /** Verifier status detail. The column name predates the swap from Verifalia to Apify. */
   email_verifalia_status: string
   mx_ok: boolean | null
   domain_catch_all: boolean | null

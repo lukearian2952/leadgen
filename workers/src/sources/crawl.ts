@@ -211,7 +211,19 @@ export function htmlToText(html: string): string {
     .trim()
 }
 
-const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+/**
+ * Bounded on purpose. With unbounded `+` on both sides the scan is quadratic in
+ * the length of any run of local-part characters that contains no `@`, and
+ * inline base64 is exactly that. corewellnesslbk.com embeds a 628,154-character
+ * `data:text/javascript;base64,` payload; on 2026-09-13 the unbounded pattern
+ * pinned the crawl worker's only thread for 20 minutes and every crawl on that
+ * worker stalled behind it. 64 and 253 are the RFC limits, so no real address
+ * is lost.
+ */
+const EMAIL_RE = /[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}/g
+
+/** Inline base64 payloads. Never an address, and most of the scan on pages that embed them. */
+const DATA_URI_RE = /data:[a-z0-9/+.-]*;base64,[A-Za-z0-9+/=]*/gi
 /** Asset filenames match the email shape; excluding them is not optional. */
 const NOT_EMAIL_RE = /\.(png|jpe?g|gif|svg|webp|css|js|woff2?|ttf|ico|mp4|pdf)$/i
 
@@ -228,8 +240,9 @@ function normaliseScrapedEmail(raw: string): string {
   return decoded.replace(/\s+/g, '').toLowerCase()
 }
 
-export function extractEmails(html: string, preferHost?: string): string[] {
+export function extractEmails(rawHtml: string, preferHost?: string): string[] {
   const found = new Set<string>()
+  const html = rawHtml.replace(DATA_URI_RE, ' ')
 
   for (const m of html.matchAll(/mailto:([^"'>?\s]+)/gi)) {
     // `decodeURIComponent` turns `%20` into a real space, which `.trim()` then

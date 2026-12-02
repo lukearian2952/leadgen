@@ -5,7 +5,7 @@
 // The app talks to Supabase for everything: auth, campaign rows, leads, logs,
 // alerts, the `start_campaign_v2` RPC and the export function. Running the
 // tests against the real project would enqueue real work — residential bytes
-// and Verifalia credits — and would make assertions depend on whatever rows
+// and verification spend — and would make assertions depend on whatever rows
 // happen to exist. Both make a smoke test unreliable and expensive.
 //
 // So every call is intercepted. The stub answers with the *shapes* the app

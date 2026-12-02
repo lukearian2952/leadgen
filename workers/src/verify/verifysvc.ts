@@ -58,7 +58,7 @@ export class VerifySvcProvider implements VerifierProvider {
       if (!res.ok) return false
       const body = await res.json() as { healthy?: boolean; active_ips?: number }
       // Healthy but with zero usable IPs is "not available" for our purposes —
-      // the hybrid router needs to send this batch to Verifalia instead.
+      // the hybrid router needs to send this batch to the paid verifier instead.
       return body.healthy === true && (body.active_ips ?? 0) > 0
     } catch {
       return false

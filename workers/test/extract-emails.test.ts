@@ -42,3 +42,39 @@ describe('extractEmails — mailto decoding', () => {
     expect(out[0]).toBe('b@mine.com')
   })
 })
+
+describe('extractEmails — pages that stalled the crawl worker', () => {
+  // corewellnesslbk.com, 2026-09-13: a 628,154-character
+  // `data:text/javascript;base64,` script src. The unbounded address pattern
+  // is quadratic in a run like that, ran for 20 minutes on the worker's only
+  // thread, and every crawl queued behind it stopped.
+
+  it('scans a page with a huge inline base64 payload in well under a second', () => {
+    const payload = 'QUJD'.repeat(160_000) // 640,000 base64 characters, no '@'
+    const html = `<script src="data:text/javascript;base64,${payload}"></script>` +
+      '<p>Contact lauren@corewellnesslbk.com</p>'
+
+    const started = performance.now()
+    const found = extractEmails(html)
+
+    expect(performance.now() - started).toBeLessThan(1000)
+    expect(found).toEqual(['lauren@corewellnesslbk.com'])
+  })
+
+  it('stays fast on a long run of address characters outside any data URI', () => {
+    // Stripping data URIs is the fast path, not the guarantee. The bounded
+    // pattern has to hold on its own for base64 that is not in a data URI.
+    const html = `<div>${'a'.repeat(300_000)}</div> write to jane@x.com`
+
+    const started = performance.now()
+    const found = extractEmails(html)
+
+    expect(performance.now() - started).toBeLessThan(2000)
+    expect(found).toEqual(['jane@x.com'])
+  })
+
+  it('still finds a maximum-length local part', () => {
+    const local = 'a'.repeat(64)
+    expect(extractEmails(`mail ${local}@x.com now`)).toEqual([`${local}@x.com`])
+  })
+})

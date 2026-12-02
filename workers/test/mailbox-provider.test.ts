@@ -73,10 +73,18 @@ describe('a provider address does not bypass the gate', () => {
   })
 
   it('is bought only after the free ladder failed', () => {
-    const guard = src.indexOf('if (!deliverable(outcome.results, toCheck)) {')
+    const guard = src.indexOf("!deliverable(outcome.results, toCheck)")
     const call = src.indexOf('await provider.find(')
     expect(guard).toBeGreaterThan(0)
     expect(call).toBeGreaterThan(guard)
+  })
+
+  it('is not bought at all on a catch-all domain', () => {
+    // A catch-all domain returns "deliverable" for every address, so the
+    // provider's answer cannot be checked against anything. Paying Hunter to
+    // produce an address nothing can verify is the same manufactured
+    // confidence the ladder short-circuit exists to stop.
+    expect(src).toContain("ladder.stop !== 'catch_all' && !deliverable(")
   })
 
   it('admits only addresses the provider has actually seen', () => {

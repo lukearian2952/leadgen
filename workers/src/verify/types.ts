@@ -1,9 +1,9 @@
 // The verifier contract from brief §F.2.
 //
 // Two implementations sit behind it: `verify-svc` (our Go service wrapping
-// AfterShip/email-verifier, running on our own IPs) and `verifalia` (the v1
-// client, moved here unchanged as the safety net). The hybrid router in
-// hybrid.ts decides which one sees a given address.
+// AfterShip/email-verifier, running on our own IPs) and `apify-verifier` (the
+// paid BounceVerify actor on Apify, which replaced Verifalia). The hybrid router
+// in hybrid.ts decides which one sees a given address.
 
 export type VerifyStatus = 'safe' | 'invalid' | 'risky' | 'unknown'
 
@@ -38,24 +38,69 @@ export interface VerifierProvider {
   available(): Promise<boolean>
 }
 
-/** Tier assignment from brief §F. */
-export type Tier = 'A' | 'B' | 'C' | 'rejected'
+/**
+ * Tiers.
+ *
+ * Renamed from A/B/C/rejected, and the rules changed with the names — this is
+ * not a relabelling. Two things drive it, both learned from live sends:
+ *
+ *  1. **A verified verdict is not evidence on a Microsoft-hosted domain.**
+ *     Exchange Online accepts every recipient at the edge and NDRs afterwards,
+ *     so a verifier's `Deliverable` there means "the server did not object",
+ *     not "the mailbox exists". Measured: 149 of 153 Microsoft-hosted leads
+ *     came back Deliverable and never once catch-all, and 6 of the first 11
+ *     sent hard-bounced. On Google-hosted domains the same verdict bounced 0
+ *     of 6. So on Microsoft the address must ALSO have been seen on the
+ *     business's own website, or it is not trusted.
+ *
+ *  2. **An owner's name is a bonus, not a prerequisite.** The old gate rejected
+ *     any lead without one, which threw away every business whose site
+ *     published a perfectly good `info@`. Those are now their own tier rather
+ *     than a rejection.
+ */
+export type Tier = 'Gold' | 'Meh' | 'Risky' | 'Ass'
 
-export interface TierInput {
-  status: VerifyStatus
-  isCatchAll: boolean
-  hasName: boolean
-  hasDomain: boolean
-  score: number
+export const ALL_TIERS: readonly Tier[] = ['Gold', 'Meh', 'Risky', 'Ass']
+
+/** The tiers worth sending to. */
+export const SENDABLE_TIERS: readonly Tier[] = ['Gold', 'Meh']
+
+export const TIER_LABEL: Record<Tier, string> = {
+  Gold:  'Gold — verified, owner named',
+  Meh:   'Meh — verified, no owner name',
+  Risky: 'Risky — catch-all, or Microsoft-hosted and unconfirmed',
+  Ass:   'Ass — no usable address',
 }
 
-export const TIER_B_MIN_SCORE = 55
+export interface TierInput {
+  /** A verified address survived selection. */
+  hasEmail: boolean
+  hasDomain: boolean
+  /** We know which human runs this business. */
+  hasOwnerName: boolean
+  status: VerifyStatus
+  isCatchAll: boolean
+  /** The recipient domain's MX is Exchange Online. */
+  microsoftHosted: boolean
+  /** This exact address was published on the business's own website. */
+  seenOnWebsite: boolean
+}
 
+/**
+ * Order matters, and each branch is load-bearing:
+ *
+ *  - No address at all ends the question before any verdict is consulted.
+ *  - Catch-all is checked before `safe`, because a catch-all domain answers
+ *    `safe` to everything including addresses that do not exist.
+ *  - The Microsoft rule is checked after `safe`, so it demotes a *deliverable*
+ *    address rather than rescuing an undeliverable one.
+ */
 export function assignTier(input: TierInput): Tier {
-  if (!input.hasName || !input.hasDomain) return 'rejected'
-  if (input.status === 'safe' && !input.isCatchAll) return 'A'
-  if (input.isCatchAll && input.score >= TIER_B_MIN_SCORE) return 'B'
-  return 'C'
+  if (!input.hasEmail || !input.hasDomain) return 'Ass'
+  if (input.isCatchAll) return 'Risky'
+  if (input.status !== 'safe') return 'Ass'
+  if (input.microsoftHosted && !input.seenOnWebsite) return 'Risky'
+  return input.hasOwnerName ? 'Gold' : 'Meh'
 }
 
 /**

@@ -118,7 +118,7 @@ export function cool(record: IpRecord, reason: string, now: number): IpRecord {
 export interface RoutingDecision {
   /** IP to dial from, or null when none is usable. */
   ip: string | null
-  /** True when every configured IP is cooling — route to Verifalia instead. */
+  /** True when every configured IP is cooling — route to the paid verifier instead. */
   allCooling: boolean
   /** True when IPs exist and are active but all are at their hourly cap. */
   allAtCap: boolean

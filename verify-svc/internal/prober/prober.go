@@ -246,7 +246,7 @@ func (p *Prober) Verify(ctx context.Context, emails []string) ([]Result, error) 
 		// explicitly, that it accepts no mail. The library reports
 		// HasMXRecord=true for it, so without this check we would try to dial
 		// the host "." , fail to connect, and report `unknown` — turning a
-		// definitive "invalid" into a paid Verifalia escalation. example.com
+		// definitive "invalid" into a paid verifier escalation. example.com
 		// does exactly this, which is how it was caught.
 		if host == "" || host == "." {
 			for _, e := range addrs {
@@ -322,7 +322,7 @@ func (p *Prober) probeDomain(
 	}
 	if decision.IP == "" {
 		// Hourly cap reached. Not a block — waiting fixes it, so this must not
-		// burn paid Verifalia budget.
+		// burn paid verification budget.
 		for _, e := range addrs {
 			results[e].Status = StatusUnknown
 			results[e].Detail = "hourly cap reached for this MX"

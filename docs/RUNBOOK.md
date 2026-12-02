@@ -180,19 +180,23 @@ mailboxes — an unknown is the absence of a verdict.
 
 ```bash
 set -a; . /opt/leadgen/.env; set +a
-curl -s -u "$VERIFALIA_USERNAME:$VERIFALIA_PASSWORD" \
-  https://api.verifalia.com/v2.6/credits/balance
+curl -s -H "Authorization: Bearer $APIFY_API_KEY" \
+  https://api.apify.com/v2/users/me/limits
 ```
 
-`creditPacks` near zero is the answer. Top up, then re-run the affected leads:
+`current.monthlyUsageUsd` at `limits.maxMonthlyUsageUsd` is the answer, and an
+open `verifier_payment_required` alert confirms it. A lead the verifier could not
+answer is parked `pending_verify` with the reason in `evidence.verify_unavailable`
+— read that before assuming it is the account. Raise the limit, then re-run the
+affected leads:
 
 ```bash
 npx tsx scripts/rematch-leads.ts <campaignId> <ids.json>
 ```
 
 Port 25 is blocked upstream by the host (`docs/hostinger-evidence.txt`), so
-`VERIFIER=verifalia` has **no working fallback**. `verify-svc` cannot cover a
-Verifalia outage until that changes.
+`VERIFIER=apify` (formerly `verifalia`) has **no working fallback**. `verify-svc`
+cannot cover an Apify outage until that changes.
 
 ### "SERP results are garbage / all dictionary definitions"
 
@@ -264,7 +268,7 @@ Three budgets, three different mechanisms.
 | Budget | Cap | Enforced by |
 |---|---|---|
 | Residential bytes | `METER_BUDGET_BYTES`, 2.5 GB/campaign | `proxy-meter` refuses new connections |
-| Verification | `VERIFALIA_MAX_CENTS_PER_CAMPAIGN` = 3000 | `verify-worker`, per campaign |
+| Verification | `APIFY_VERIFY_MAX_CENTS_PER_CAMPAIGN` = 3000 (compose falls back to the pre-swap `VERIFALIA_MAX_CENTS_PER_CAMPAIGN`) | `verify-worker`, per campaign |
 | Registry disk | `REGISTRY_MAX_DB_MB` = 20,000 (20 GB) | `registry:ingest`, checked every 20 batches, against **registry-db** |
 
 ```sql
@@ -398,7 +402,7 @@ refusing. **Only "does application data flow" is a valid test from off-box.**
 
 | Situation | Decision |
 |---|---|
-| Verifalia out of credits | Buy credits. No row can reach Tier A without it |
+| Apify verification allowance exhausted | Raise the account's monthly usage limit or top up. No row can reach Tier A without it |
 | Supabase near 500 MB | It is lead volume now, not the registry. Supabase Pro ($25/mo, 8 GB), or prune old campaigns |
 | registry-db near 20 GB | Raise `REGISTRY_MAX_DB_MB`, or drop a state's slice |
 | Named-rate needs CA/IL | Paid registry data — a purchasing decision |

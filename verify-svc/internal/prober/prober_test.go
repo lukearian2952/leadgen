@@ -423,7 +423,7 @@ func TestFailuresOutsideTheWindowDoNotCoolTheIP(t *testing.T) {
 }
 
 // The whole point of the change: a cooled IP has to produce ErrAllCooling, which
-// is what the worker turns into a Verifalia escalation.
+// is what the worker turns into a paid-verifier escalation.
 func TestIPCoolingEscalatesToFallback(t *testing.T) {
 	store := activeStore()
 	p := deadProber(t, store)

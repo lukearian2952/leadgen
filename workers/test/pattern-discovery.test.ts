@@ -3,7 +3,7 @@ import {
   discoverPattern, domainHasPublishedMailbox, addressesFromText, addressQuery,
 } from '../src/lib/pattern-discovery.js'
 import {
-  candidateLadder, followsAcceptedShape, renderPattern, inferPattern,
+  candidateLadder, MAX_OWNER_GUESSES, followsAcceptedShape, renderPattern, inferPattern,
 } from '../src/lib/patterns.js'
 
 const people = [{ first: 'Sarah', last: 'Kandhorov' }]
@@ -130,20 +130,34 @@ describe('the four extra patterns', () => {
 })
 
 describe('candidateLadder', () => {
-  it('is the standard six by default — the extras were a measured loss', () => {
+  it('is capped at five, most-likely shapes first', () => {
     // Measured on the 75-business benchmark: the extras recovered zero
-    // mailboxes while taking Verifalia checks from 79 to 205.
+    // mailboxes while taking Verifalia checks from 79 to 205. The cap goes
+    // further and drops the two rarest of the standard shapes as well —
+    // `first_last@` and `last@` — because seven candidates is seven credits on
+    // every domain with no learned pattern.
     const out = candidateLadder('Jane', 'Smith', 'x.com')
-    expect(out).toHaveLength(7)   // the six shapes plus `last@`
+    expect(out).toHaveLength(MAX_OWNER_GUESSES)
+    expect(out).toEqual([
+      'jane.smith@x.com', 'jane@x.com', 'jsmith@x.com',
+      'janes@x.com', 'j.smith@x.com',
+    ])
     expect(out).not.toContain('janesmith@x.com')
     expect(out).not.toContain('smithjane@x.com')
   })
 
-  it('appends the extras when explicitly enabled', () => {
+  it('keeps the cap even with the extras enabled', () => {
     const out = candidateLadder('Jane', 'Smith', 'x.com', 'f_last', true)
+    // A learned pattern still takes slot 0 — the cap trims the tail, which is
+    // where the least likely shapes live, never the head.
     expect(out[0]).toBe('j_smith@x.com')
+    expect(out).toHaveLength(MAX_OWNER_GUESSES)
+  })
+
+  it('lets a caller widen the ladder deliberately', () => {
+    const out = candidateLadder('Jane', 'Smith', 'x.com', null, true, 11)
     expect(out).toHaveLength(11)
-    // The standard six still come before the extras.
+    // The standard shapes still come before the extras.
     expect(out.indexOf('jane.smith@x.com')).toBeLessThan(out.indexOf('janesmith@x.com'))
   })
 

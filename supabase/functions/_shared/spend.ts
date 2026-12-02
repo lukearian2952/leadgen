@@ -1,7 +1,7 @@
 // Per-campaign spend estimate.
 //
 // The gate makes the pipeline spend more per lead (extra Place Details fields,
-// a crawl, up to two model calls, more Verifalia credits), so the cost has to
+// a crawl, up to two model calls, more verification checks), so the cost has to
 // be visible on the campaign row rather than discovered on an invoice.
 //
 // Rates are list prices at the time of writing. Anthropic's are exact; Google's
@@ -15,8 +15,8 @@ export const RATES = {
   maps_text_search: 0.032,
   /** Place Details with Basic + Contact + Atmosphere fields, per request. */
   maps_place_details: 0.025,
-  /** Verifalia, per address verified. Plan-dependent. */
-  verifalia_credit: 0.003,
+  /** Email verification (BounceVerify on Apify), per address: $0.00089 plus run compute. */
+  email_verify_check: 0.0011,
   /** claude-haiku-4-5, per input token ($1.00 / MTok). */
   haiku_input_token: 1.00 / 1_000_000,
   /** claude-haiku-4-5, per output token ($5.00 / MTok). */

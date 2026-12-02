@@ -114,10 +114,12 @@ dropped — its free API tier no longer exists.
 | `VERIFY_IPS` | **yes** for `verify` | your VPS's public IPs, comma separated | verify-worker, **verify-svc** |
 | `VERIFY_HELO_DOMAIN` | **yes** for `verify` | a domain you own that is *not* a sending domain | verify-worker, **verify-svc** |
 | `VERIFY_FROM_EMAIL` | **yes** for `verify` | a real mailbox on `VERIFY_HELO_DOMAIN` | verify-worker, **verify-svc** |
-| `VERIFIER` | no (`hybrid`) | `reacher` \| `verifalia` \| `hybrid` | verify-worker |
-| `VERIFALIA_USERNAME` | no | verifalia.com → Sub-accounts | verify-worker |
-| `VERIFALIA_PASSWORD` | no | same | verify-worker |
-| `VERIFALIA_MAX_CENTS_PER_CAMPAIGN` | no (500) | your call | verify-worker |
+| `VERIFIER` | no (`hybrid`) | `apify` \| `hybrid` \| `reacher` — `verifalia` still boots, as an alias for `apify` | verify-worker, enrich-worker |
+| `APIFY_API_KEY` | **yes** when `VERIFIER=apify` | console.apify.com → Settings → API & Integrations | verify-worker, enrich-worker, scripts via `run.sh` |
+| `APIFY_VERIFY_MAX_CENTS_PER_CAMPAIGN` | no (500) | your call. Compose falls back to the pre-swap `VERIFALIA_MAX_CENTS_PER_CAMPAIGN` | verify-worker, enrich-worker |
+
+The paid verifier is the BounceVerify actor on Apify (`workers/src/verify/apify-verifier.ts`),
+which replaced Verifalia on 2026-09-13.
 
 Each IP in `VERIFY_IPS` needs **PTR/rDNS** resolving to `VERIFY_HELO_DOMAIN`,
 and an **SPF** record on that domain listing the IP. `VERIFY_FROM_EMAIL` must be

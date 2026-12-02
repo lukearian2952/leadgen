@@ -6,8 +6,9 @@
 //   3. A learned domain pattern collapses six guesses to one.
 //   4. Only then fall back to the full candidate ladder.
 //
-// Verification goes through the hybrid router, so verify-svc sees everything
-// and Verifalia only sees unknown/risky verdicts on high-trust names.
+// Verification goes through the hybrid router: under VERIFIER=hybrid verify-svc
+// sees everything and the paid verifier only unknown/risky verdicts on
+// high-trust names; under VERIFIER=apify the paid verifier sees everything.
 
 import type { Task } from 'graphile-worker'
 import { wrapTask, type JobContext } from './wrap.js'
@@ -16,8 +17,10 @@ import { buildVerifier } from './verify-batch.js'
 import { makeMailboxProvider, type MailboxProvider } from '../sources/mailbox-provider.js'
 import type { Candidate } from '../verify/hybrid.js'
 import { assignTier, scoreCandidate, type VerifyResult } from '../verify/types.js'
+import { probeLadder, isHit } from '../verify/probe.js'
 import {
   candidateLadder, followsAcceptedShape, foldPattern, inferPattern,
+  roleLadder, MAX_OWNER_GUESSES, MAX_ROLE_GUESSES,
   type PatternName, type PatternRecord,
 } from '../lib/patterns.js'
 import {
@@ -34,7 +37,7 @@ import {
 import {
   freemailBusinessVerified, FREEMAIL_TIER_REASON, CATCH_ALL_TIER_REASON,
 } from '../lib/freemail.js'
-import { hasMx } from '../lib/dns.js'
+import { hasMx, mxHosts, isMicrosoftMx } from '../lib/dns.js'
 
 interface Payload { campaignId: string; leadId: string; [key: string]: unknown }
 
@@ -81,7 +84,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
     }
 
     const domain = extractDomain(lead.website)
-    if (!domain || isJunkDomain(domain)) return finish('rejected', domain ? 'junk_domain' : 'no_website')
+    if (!domain || isJunkDomain(domain)) return finish('Ass', domain ? 'junk_domain' : 'no_website')
 
     const nameReason = checkFirstName(lead.owner_first_name)
     const hasName = !nameReason
@@ -103,7 +106,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
       mxReason: string, addresses: string[],
     ): Promise<void> => {
       const freemails = addresses.filter(e => isFreemail(emailDomain(e)))
-      if (!freemails.length) return finish('rejected', mxReason)
+      if (!freemails.length) return finish('Ass', mxReason)
 
       const verifier = buildVerifier(config, db, ctx.logger, campaignId)
       const outcome = await verifier.verify(
@@ -134,7 +137,12 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
           linkedInProfileLinksToDomain: false,
         })
 
-        await writeContact(db, campaignId, lead, result, 'B', score,
+        // Published, verified, not catch-all, and on a consumer provider rather
+        // than Exchange — so the Microsoft rule cannot apply and the only
+        // question left is whether we know whose mailbox it is.
+        const freemailTier = hasName ? 'Gold' : 'Meh'
+
+        await writeContact(db, campaignId, lead, result, freemailTier, score,
           '', FREEMAIL_TIER_REASON, [lead.owner_source || 'site_crawl'], {
             freemail_matched_token: verdict.matchedToken ?? null,
             mx_status: mxReason,
@@ -143,30 +151,31 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
 
         await db.query(
           `update leads
-              set enrich_done = true, tier = 'B', score = $2, reject_reason = '',
+              set enrich_done = true, pending_verify = false, tier = $7, score = $2, reject_reason = '',
                   tier_reason = $3, owner_email = $4, email_status = $5,
                   evidence = evidence || $6::jsonb
             where id = $1`,
           [leadId, score, FREEMAIL_TIER_REASON, result.email, result.status,
            JSON.stringify({
-             freemail_tier_b: {
+             freemail_published: {
                email: result.email, matched_token: verdict.matchedToken ?? null,
                mx_status: mxReason, provider: result.provider,
              },
-           })])
+           }),
+           freemailTier])
 
         ctx.cost.detail = {
-          tier: 'B', tier_reason: FREEMAIL_TIER_REASON, score,
+          tier: freemailTier, tier_reason: FREEMAIL_TIER_REASON, score,
           status: result.status, mx_status: mxReason,
-          verifalia_checks: outcome.stats.verifaliaChecks,
+          paid_verifier_checks: outcome.stats.paidChecks,
           verify_svc_checks: outcome.stats.verifySvcChecks,
         }
         return
       }
 
-      return finish('rejected', rejectReason, {
+      return finish('Ass', rejectReason, {
         freemail_considered: freemails,
-        verifalia_checks: outcome.stats.verifaliaChecks,
+        paid_verifier_checks: outcome.stats.paidChecks,
       })
     }
 
@@ -182,12 +191,32 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
     const mxOk = await hasMx(domain)
     await db.query(`update leads set mx_ok = $2 where id = $1`, [leadId, mxOk])
     if (mxOk !== true) {
-      if (!hasName) return finish('rejected', nameReason!)
       return tryPublishedFreemail(
         mxOk === false ? 'no_mx' : 'mx_unknown', published)
     }
 
-    if (!hasName) return finish('rejected', nameReason!)
+    // ── who runs this domain's mail ───────────────────────────────────────────
+    //
+    // Resolved once, here, because it changes what counts as proof. On Exchange
+    // Online a `Deliverable` verdict is the server declining to object rather
+    // than confirming a mailbox, so the tier rules require the address to have
+    // been published on the business's own site as well. See verify/types.ts.
+    const mx = await mxHosts(domain)
+    const microsoftHosted = isMicrosoftMx(mx)
+    if (microsoftHosted) {
+      ctx.logger.info('recipient is Microsoft-hosted — verification alone will not qualify it',
+        { domain, mx: mx[0] ?? '' })
+    }
+
+    // A nameless lead is no longer a dead one. It cannot be guessed *at* — there
+    // is no name to build a candidate from — but the business may well publish a
+    // perfectly good address, and a role inbox on a domain that reads its mail
+    // is a real contact. It reaches Meh rather than Gold, never nothing.
+    if (!hasName) {
+      ctx.logger.info('no owner name — routing to published and role addresses', {
+        reason: nameReason,
+      })
+    }
 
     // ── pattern discovery ─────────────────────────────────────────────────────
     //
@@ -227,19 +256,79 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
       lead.owner_first_name, lead.owner_last_name, domain, known?.pattern,
       config.patternLadderExtras)
 
-    const toCheck = [...new Set([siteEmail, ...generated].filter(Boolean))]
-      .filter(e => !isGenericLocalPart(e))
-    if (!toCheck.length) return finish('rejected', 'no_candidate_addresses')
+    // ── the candidate ladder ──────────────────────────────────────────────────
+    //
+    // Preference order, best evidence first. It is spent one probe at a time
+    // (see verify/probe.ts), so position 0 is the address we would most like to
+    // be able to send to, not merely the first one generated.
+    //
+    //   1. a published address that is *also* the owner's — both kinds of
+    //      evidence at once, and the only shape that qualifies a Microsoft
+    //      domain for Gold without further work
+    //   2. the domain's learned pattern, then the owner ladder (max 5)
+    //   3. any other address the business publishes, role inboxes included
+    //   4. guessed role inboxes, but only when the site published nothing
+    //
+    // Step 3 is new and it is where most of the recovered volume comes from:
+    // `info@` scraped off a contact page used to be discarded before
+    // verification by the generic-local-part filter, which meant a business that
+    // published a working inbox and no owner name produced no lead at all.
+    const ownerish = (email: string) =>
+      hasName && Boolean(inferPattern(email, lead.owner_first_name, lead.owner_last_name))
+
+    // Lowercased once: both the score and the Microsoft rule ask "was this exact
+    // address published?", and a case mismatch there would silently demote a
+    // qualifying lead.
+    const publishedSet = new Set(published.filter(isValidEmail).map(e => e.toLowerCase()))
+
+    const publishedOnDomain = published
+      .filter(isValidEmail)
+      .filter(e => emailDomain(e) === domain)
+
+    const publishedOwner = publishedOnDomain.filter(ownerish)
+    const publishedOther = publishedOnDomain.filter(e => !ownerish(e))
+
+    // Role guesses are a last resort, not a supplement: a business that
+    // publishes an address has already told us where its mail goes, and guessing
+    // alongside that spends credits to second-guess evidence we already hold.
+    const roleGuesses = publishedOnDomain.length ? [] : roleLadder(domain, MAX_ROLE_GUESSES)
+
+    const toCheck = [...new Set([
+      ...publishedOwner,
+      siteEmail,
+      ...generated,
+      ...publishedOther,
+      ...roleGuesses,
+    ].filter(Boolean).map(e => e.toLowerCase()))]
+
+    if (!toCheck.length) return finish('Ass', 'no_candidate_addresses')
+
+    ctx.logger.info('candidate ladder built', {
+      candidates: toCheck.length, publishedOwner: publishedOwner.length,
+      guessed: generated.length, publishedOther: publishedOther.length,
+      roleGuesses: roleGuesses.length, hasName, microsoftHosted,
+    })
 
     // ── verify ────────────────────────────────────────────────────────────────
     // High trust = registry, LinkedIn or SERP — the sources that corroborate a
     // name from outside the business's own marketing copy. Phase 2 had none of
-    // them, so nothing earned a paid Verifalia second opinion and the budget
+    // them, so nothing earned a paid second opinion and the budget
     // went untouched. Phase 3 has two, so it starts being spent.
     const candidates: Candidate[] = toCheck.map(email => ({ email, highTrustName: highTrust }))
 
     const verifier = buildVerifier(config, db, ctx.logger, campaignId)
-    const outcome = await verifier.verify(campaignId, candidates)
+
+    // One probe, then — only if the first address was genuinely undeliverable —
+    // the rest in a single batch. A catch-all or risky first answer ends the
+    // ladder where it stands, because that verdict is about the domain and the
+    // remaining candidates would inherit it unchanged.
+    const ladder = await probeLadder(verifier, campaignId, candidates)
+    const outcome = { results: [...ladder.results], stats: { ...ladder.stats } }
+
+    ctx.logger.info('ladder spent', {
+      stop: ladder.stop, checked: ladder.checked, of: candidates.length,
+      rounds: ladder.rounds, saved: candidates.length - ladder.checked,
+    })
 
     const deliverable = (rs: readonly VerifyResult[], order: readonly string[]) => {
       for (const email of order) {
@@ -265,7 +354,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
     let providerLookup: Awaited<ReturnType<MailboxProvider['find']>> = null
     let providerName: string | null = null
 
-    if (!deliverable(outcome.results, toCheck)) {
+    if (ladder.stop !== 'catch_all' && !deliverable(outcome.results, toCheck)) {
       const provider = makeMailboxProvider(config, ctx.logger)
       if (provider && lead.owner_first_name && lead.owner_last_name) {
         const { rows: [spent] } = await db.query<{ units: number }>(
@@ -327,7 +416,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
             const extra = await verifier.verify(
               campaignId, [{ email: found, highTrustName: highTrust }])
             outcome.results.push(...extra.results)
-            outcome.stats.verifaliaChecks += extra.stats.verifaliaChecks
+            outcome.stats.paidChecks += extra.stats.paidChecks
             outcome.stats.verifySvcChecks += extra.stats.verifySvcChecks
             outcome.stats.spendCents += extra.stats.spendCents
             toCheck.push(found)
@@ -348,13 +437,50 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
             ?? outcome.results[0]
     }
 
-    if (!chosen) return finish('rejected', 'no_verdict')
+    if (!chosen) return finish('Ass', 'no_verdict')
+
+    // ── the verifier could not run ────────────────────────────────────────────
+    //
+    // `unavailable` and `unknown` both arrive as a non-verdict, and conflating
+    // them is how an outage rewrites a campaign. A verifier that ran and reached
+    // no conclusion is a statement about the mailbox and belongs in Ass; a
+    // verifier that never ran — out of credits, bad credentials, every IP
+    // cooling — is a statement about us, and tiering on it would demote every
+    // remaining lead in the batch to Ass and destroy the verdict already paid
+    // for.
+    //
+    // So the row is parked with its existing tier untouched and picked up by the
+    // reconcile watchdog once verification is working again. This is the
+    // difference between a run that stops and a run that quietly deletes its own
+    // results.
+    if (outcome.results.some(r => r.unavailable)) {
+      await db.query(
+        `update leads set pending_verify = true,
+                          verify_attempts = coalesce(verify_attempts, 0) + 1,
+                          evidence = evidence || $2::jsonb
+          where id = $1`,
+        [leadId, JSON.stringify({
+          verify_unavailable: {
+            at: new Date().toISOString(),
+            detail: outcome.results.find(r => r.unavailable)?.detail ?? null,
+            candidates: toCheck.length,
+          },
+        })])
+      ctx.logger.error('verifier unavailable — lead parked, tier left as it was', undefined, {
+        leadId, detail: outcome.results.find(r => r.unavailable)?.detail ?? '',
+      })
+      ctx.cost.detail = { ...ctx.cost.detail, parked: true, reason: 'verifier_unavailable' }
+      return
+    }
 
     // Freemail. v1's narrow rule first — an owner-named mailbox at a business
-    // that runs entirely on a consumer provider. Failing that, the Phase 3
-    // path, which admits a *published, business-named* address at Tier B only.
+    // that runs entirely on a consumer provider. Failing that, the published
+    // business-named path, which either admits the address or rejects the row.
+    //
+    // It no longer forces a tier of its own. A consumer mailbox the business
+    // publishes is verified, not catch-all, and never Exchange-hosted, so the
+    // ordinary rules land it on Gold or Meh by themselves.
     const mailDomain = emailDomain(chosen.email)
-    let freemailTierB = false
     let freemailToken: string | undefined
 
     if (isFreemail(mailDomain) &&
@@ -368,10 +494,9 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
         status: chosen.status,
         isCatchAll: chosen.is_catch_all || catchAll,
       })
-      if (!verdict.accepted) return finish('rejected', `freemail:${mailDomain}`, {
+      if (!verdict.accepted) return finish('Ass', `freemail:${mailDomain}`, {
         freemail_reject: verdict.reason,
       })
-      freemailTierB = true
       freemailToken = verdict.matchedToken
     }
 
@@ -380,8 +505,9 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
       nameFromRegistryOrLinkedIn: highTrust,
       nameFromSiteWithOwnerTitle: lead.owner_source === 'site_crawl' && Boolean(lead.title),
       patternMatchesKnownDomainPattern:
-        Boolean(known && inferPattern(chosen.email, lead.owner_first_name, lead.owner_last_name) === known.pattern),
-      emailSeenOnSiteOrMailto: chosen.email === siteEmail,
+        Boolean(known && hasName &&
+          inferPattern(chosen.email, lead.owner_first_name, lead.owner_last_name) === known.pattern),
+      emailSeenOnSiteOrMailto: publishedSet.has(chosen.email.toLowerCase()),
       linkedInProfileLinksToDomain: false,
     })
 
@@ -389,65 +515,50 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
     // server accepting anything is a property of the domain, not the mailbox.
     const isCatchAll = chosen.is_catch_all || catchAll
 
-    const naturalTier = assignTier({
+    // ── the Microsoft rule ────────────────────────────────────────────────────
+    //
+    // The one piece of corroboration that is not available from the verifier.
+    // On Exchange Online, `Deliverable` and "this mailbox exists" are different
+    // claims, so the address has to have been seen somewhere the business
+    // controls — its own site, or its Google listing — before it counts.
+    //
+    // Deliberately an exact-address match and not a domain match: knowing that
+    // `info@theclinic.com` is published tells us nothing about whether
+    // `jane.smith@theclinic.com` exists, and it was precisely that inference,
+    // made implicitly by trusting the verdict, that produced the bounces.
+    const seenOnWebsite = publishedSet.has(chosen.email.toLowerCase())
+    const microsoftUnconfirmed = microsoftHosted && !seenOnWebsite
+
+    if (microsoftUnconfirmed && chosen.status === 'safe' && !isCatchAll) {
+      ctx.logger.warn('Microsoft-hosted and not published on the site — demoted to Risky', {
+        email: chosen.email, domain,
+      })
+    }
+
+    const tier = assignTier({
+      hasEmail: true,
+      hasDomain: true,
+      hasOwnerName: hasName,
       status: chosen.status,
       isCatchAll,
-      hasName: true,
-      hasDomain: true,
-      score,
+      microsoftHosted,
+      seenOnWebsite,
     })
 
-    // ── catch_all_named ───────────────────────────────────────────────────────
-    //
-    // Phase 3 lost 6 of 30 named leads to `catch_all_low_score`. The score gate
-    // was the wrong instrument: a catch-all domain accepts every address, so no
-    // amount of probing distinguishes a real mailbox from a guess, and the
-    // score was standing in for evidence it never had.
-    //
-    // Two pieces of real evidence replace it, and both must hold:
-    //
-    //   1. **The domain demonstrably receives mail** — it publishes an address
-    //      on itself, on its own site or its Google listing. A role inbox
-    //      counts: `info@theclinic.com` on the contact page is the business
-    //      saying mail sent here reaches us. That is what separates a working
-    //      catch-all from a parked domain, and it is better evidence than an
-    //      SMTP handshake that would have succeeded either way.
-    //   2. **The address is a shape a human would have been given** — the
-    //      domain's learned pattern, or `first@` / `first.last@`. A rare
-    //      corporate shape guessed onto a catch-all is manufactured confidence.
-    //
-    // The score is still computed and recorded, it just no longer gates. The
-    // result is Tier B with a distinct label so the sender can segment it away
-    // from the freemail bucket.
-    const shape = followsAcceptedShape(
-      chosen.email, lead.owner_first_name, lead.owner_last_name, known?.pattern)
-    const domainReceivesMail = domainHasPublishedMailbox(discovery)
-    const catchAllNamed = isCatchAll && !freemailTierB &&
-      chosen.status !== 'invalid' && domainReceivesMail && shape.ok
-
-    // Both concessions cap at Tier B, never Tier A. Neither has proof that this
-    // specific mailbox exists — only that it is the right shape on a domain
-    // that reads its mail.
-    const tier = naturalTier === 'rejected' ? 'rejected'
-      : freemailTierB ? 'B'
-      : catchAllNamed ? 'B'
-      : naturalTier
-
-    // The reason has to be derived from the same `isCatchAll` the tier used.
-    // Testing `chosen.is_catch_all` alone produced `not_deliverable:safe` — a
-    // deliverable address on a domain-level catch-all, correctly held out of
-    // Tier A but labelled as though the mailbox had failed.
-    const rejectReason = tier === 'A' ? ''
-      : freemailTierB || catchAllNamed ? ''
-      : tier === 'B' ? `catch_all_scored:${score}`
-      : chosen.status === 'invalid' ? 'mailbox_invalid'
-      : isCatchAll ? `catch_all_low_score:${score}`
-      : `not_deliverable:${chosen.status}`
-
-    const tierReason = freemailTierB ? FREEMAIL_TIER_REASON
-      : catchAllNamed ? CATCH_ALL_TIER_REASON
-      : tier === 'B' ? `catch_all_scored:${score}`
+    // Why this row landed where it did. Read by the UI and by the MailForge
+    // bridge, so it has to name the *deciding* condition rather than the first
+    // one that happened to be true.
+    const tierReason =
+      isCatchAll                       ? `catch_all:${score}`
+      : microsoftUnconfirmed && chosen.status === 'safe'
+                                       ? 'microsoft_unconfirmed'
+      : tier === 'Meh'                 ? 'no_owner_name'
       : ''
+
+    const rejectReason =
+      tier !== 'Ass'                   ? ''
+      : chosen.status === 'invalid'    ? 'mailbox_invalid'
+      : `not_deliverable:${chosen.status}`
 
     await writeContact(db, campaignId, lead, chosen, tier, score,
       rejectReason, tierReason, [lead.owner_source || 'site_crawl'], {
@@ -466,7 +577,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
               evidence = evidence || $8::jsonb
         where id = $1`,
       [leadId, tier, score, rejectReason,
-       tier === 'A' || tier === 'B' ? chosen.email : '',
+       tier === 'Ass' ? '' : chosen.email,
        chosen.status, chosen.is_catch_all || catchAll,
        JSON.stringify({
          verified: { email: chosen.email, status: chosen.status, provider: chosen.provider,
@@ -474,7 +585,9 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
          candidates_tried: toCheck,
          pattern_used: known?.pattern ?? null,
          score_signals: { high_trust: highTrust, site_title: Boolean(lead.title),
-                          seen_on_site: chosen.email === siteEmail },
+                          seen_on_site: seenOnWebsite,
+                          microsoft_hosted: microsoftHosted,
+                          mx: mx[0] ?? '' },
        }), tierReason])
 
     // A confirmed-good address teaches this domain's pattern for every future
@@ -492,7 +605,7 @@ export function makeEnrichLeadTask(deps: TaskDeps): Task {
       corroboration: lead.corroboration ?? [],
       candidates: toCheck.length,
       verify_svc_checks: outcome.stats.verifySvcChecks,
-      verifalia_checks: outcome.stats.verifaliaChecks,
+      paid_verifier_checks: outcome.stats.paidChecks,
       both_ran: outcome.stats.bothRan, agreed: outcome.stats.agreed,
       pattern_used: known?.pattern ?? null,
       // The provider's hit rate is the number the whole component is judged on,

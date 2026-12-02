@@ -2,10 +2,11 @@
 //
 //   1. verify-svc first, for everything.
 //   2. `unknown` / `risky` on a Tier-B candidate (registry- or LinkedIn-named,
-//      catch-all domain) gets a second opinion from Verifalia.
-//   3. `invalid` and `safe` never go to Verifalia — the verdict is already
-//      actionable and a credit spent on it buys nothing.
-//   4. Verifalia spend is capped per campaign. On exhaustion we keep the
+//      catch-all domain) gets a second opinion from the paid verifier (the
+//      Apify actor in apify-verifier.ts).
+//   3. `invalid` and `safe` never go to the paid verifier — the verdict is
+//      already actionable and a check spent on it buys nothing.
+//   4. Paid spend is capped per campaign. On exhaustion we keep the
 //      verify-svc verdict and flag the lead `verifier_budget_exhausted`.
 //
 // Rule 3 is the one that keeps this cheap. v1 verified every candidate address
@@ -13,7 +14,7 @@
 // provider only ever sees addresses where a second opinion changes the answer.
 
 import type { VerifierProvider, VerifyResult } from './types.js'
-import { VERIFALIA_COST_CENTS } from './verifalia.js'
+import { APIFY_VERIFY_COST_CENTS } from './apify-verifier.js'
 import type { Logger } from '../logger.js'
 
 export interface Candidate {
@@ -31,7 +32,8 @@ export interface HybridOutcome {
   /** Per-provider counts for the campaign report. */
   stats: {
     verifySvcChecks: number
-    verifaliaChecks: number
+    /** Paid-verifier checks that returned a verdict. Recorded on job_runs as `paid_verifier_checks`. */
+    paidChecks: number
     spendCents: number
     budgetExhausted: boolean
     /** Addresses where both providers ran, and how often they agreed. */
@@ -49,7 +51,7 @@ export interface HybridOutcome {
 }
 
 export interface BudgetLedger {
-  /** Cents already spent with Verifalia on this campaign. */
+  /** Cents already spent on paid verification for this campaign. */
   spentCents(campaignId: string): Promise<number>
   record(campaignId: string, cents: number): Promise<void>
 }
@@ -71,10 +73,10 @@ export class HybridVerifier {
     private readonly maxCentsPerCampaign: number,
     private readonly logger: Logger,
     /**
-     * True when the *primary* charges per check — i.e. VERIFIER=verifalia.
+     * True when the *primary* charges per check — i.e. VERIFIER=apify.
      *
      * The cap used to apply only to the fallback, on the assumption that the
-     * primary is our own free service. Running Verifalia as primary under that
+     * primary is our own free service. Running a paid primary under that
      * assumption spends without limit, which is exactly the configuration used
      * while port 25 is blocked.
      */
@@ -84,12 +86,12 @@ export class HybridVerifier {
   /** How many paid checks the remaining campaign budget allows. */
   private async affordableChecks(campaignId: string): Promise<number> {
     const spent = await this.ledger.spentCents(campaignId)
-    return Math.max(0, Math.floor((this.maxCentsPerCampaign - spent) / VERIFALIA_COST_CENTS))
+    return checksWithin(this.maxCentsPerCampaign - spent)
   }
 
   async verify(campaignId: string, candidates: Candidate[]): Promise<HybridOutcome> {
     const stats: HybridOutcome['stats'] = {
-      verifySvcChecks: 0, verifaliaChecks: 0, spendCents: 0,
+      verifySvcChecks: 0, paidChecks: 0, spendCents: 0,
       budgetExhausted: false, bothRan: 0, agreed: 0,
       byProvider: {}, reroutedToFallback: false,
     }
@@ -127,7 +129,9 @@ export class HybridVerifier {
       if (stats.spendCents > 0) await this.ledger.record(campaignId, stats.spendCents)
 
       primaryResults = [...ran, ...beyond.map(e => budgetBlocked(e, this.primary.name))]
-      stats.verifaliaChecks = ran.length
+      // Only answered checks count. The unverified-tier monitor reads this, and
+      // counting a run that never answered would tell it the lead was judged.
+      stats.paidChecks = ran.filter(r => !r.unavailable).length
     } else {
       primaryResults = await this.primary.verify(emails)
       stats.verifySvcChecks = primaryResults.length
@@ -163,11 +167,11 @@ export class HybridVerifier {
     // ── Rule 4: budget ───────────────────────────────────────────────────────
     const alreadySpent = await this.ledger.spentCents(campaignId)
     const remainingCents = this.maxCentsPerCampaign - alreadySpent
-    const affordable = Math.max(0, Math.floor(remainingCents / VERIFALIA_COST_CENTS))
+    const affordable = checksWithin(remainingCents)
 
     if (affordable <= 0) {
       stats.budgetExhausted = true
-      this.logger.warn('Verifalia budget exhausted for campaign — keeping verify-svc verdicts', {
+      this.logger.warn('paid verifier budget exhausted for campaign — keeping verify-svc verdicts', {
         campaignId, alreadySpent, cap: this.maxCentsPerCampaign, wanted: escalate.length,
       })
       const results = primaryResults.map(flagExhausted)
@@ -176,7 +180,7 @@ export class HybridVerifier {
     }
 
     if (!await this.fallback.available()) {
-      this.logger.warn('Verifalia unavailable — keeping verify-svc verdicts', { campaignId })
+      this.logger.warn('paid verifier unavailable — keeping verify-svc verdicts', { campaignId })
       stats.byProvider = tally(primaryResults)
       return { results: primaryResults, stats }
     }
@@ -190,7 +194,7 @@ export class HybridVerifier {
     if (toEscalate.length < escalate.length) stats.budgetExhausted = true
 
     const secondOpinions = await this.fallback.verify(toEscalate.map(r => r.email))
-    stats.verifaliaChecks += secondOpinions.length
+    stats.paidChecks += secondOpinions.filter(r => !r.unavailable).length
     stats.spendCents += secondOpinions.reduce((sum, r) => sum + r.cost_cents, 0)
     await this.ledger.record(campaignId, stats.spendCents)
 
@@ -202,6 +206,17 @@ export class HybridVerifier {
         return stats.budgetExhausted && isEscalatable(primary, byEmail)
           ? flagExhausted(primary)
           : primary
+      }
+
+      // The second opinion could not run. The primary's verdict is still a
+      // real one, so it stands, rather than being replaced by a non-answer that
+      // would park a lead verify-svc already judged.
+      if (second.unavailable) {
+        return {
+          ...primary,
+          detail: [primary.detail, `second opinion unavailable: ${second.detail ?? ''}`]
+            .filter(Boolean).join(' | '),
+        }
       }
 
       stats.bothRan++
@@ -259,7 +274,7 @@ export class HybridVerifier {
     })
 
     const fallbackResults = await this.fallback.verify(within)
-    stats.verifaliaChecks += fallbackResults.length
+    stats.paidChecks += fallbackResults.filter(r => !r.unavailable).length
     stats.spendCents += fallbackResults.reduce((sum, r) => sum + r.cost_cents, 0)
     if (stats.spendCents > 0) await this.ledger.record(campaignId, stats.spendCents)
     stats.reroutedToFallback = true
@@ -269,6 +284,17 @@ export class HybridVerifier {
     stats.byProvider = tally(results)
     return { results, stats }
   }
+}
+
+/**
+ * Whole paid checks a remaining budget covers.
+ *
+ * The tolerance is not cosmetic: spend accumulates as a float sum of 0.11s, and
+ * 0.44 - (0.11 + 0.11 + 0.11) is 0.10999…, which floors to zero and would refuse
+ * a check the cap still allows.
+ */
+function checksWithin(remainingCents: number): number {
+  return Math.max(0, Math.floor(remainingCents / APIFY_VERIFY_COST_CENTS + 1e-9))
 }
 
 /** Count final verdicts per provider, for the funnel. */

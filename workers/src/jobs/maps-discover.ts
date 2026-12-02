@@ -11,13 +11,17 @@
 import type { Task } from 'graphile-worker'
 import { wrapTask, jobKey, type JobContext } from './wrap.js'
 import type { TaskDeps } from './index.js'
-import { MapsSource, parseCsv, type MapsBusiness } from '../sources/maps.js'
+import { type MapsBusiness } from '../sources/maps.js'
+import { PlacesSource } from '../sources/places.js'
 import { resolveLocationScope, checkInScope } from '../lib/geo.js'
 import { resolveNicheFilter, checkNicheTypes, nicheQueryVariants } from '../lib/niche-types.js'
 import { extractDomain, isJunkDomain } from '../lib/identity.js'
 import { normaliseName } from '../lib/normalise.js'
-import { expandLocation } from '../lib/locations.js'
+import { expandLocationSmart, hasCuratedCities, LLM_CITY_COUNT } from '../lib/locations.js'
+import { isUnlimitedTarget } from '../lib/targets.js'
 import { recordSourceCost } from './crawl-site.js'
+import { SUPPORTED_STATES } from '../sources/registry/index.js'
+import { PgAlertSink, ALERT_NO_REGISTRY_COVERAGE } from '../verify/alerts.js'
 import { httpFetch } from '../net.js'
 import type { Logger } from '../logger.js'
 
@@ -60,28 +64,78 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
 
   return wrapTask<Payload>({ stage: 'maps:discover', db }, async (payload, ctx) => {
     const { campaignId, niche, location, targetCount, existingJobId } = payload
-    const source = new MapsSource(config.mapsScraperUrl, ctx.logger)
+    const source = new PlacesSource(config.googlePlacesApiKey, ctx.logger)
+    if (!source.configured) {
+      throw new Error(
+        'GOOGLE_PLACES_API_KEY is not set. Discovery now runs on the official ' +
+        'Places API and cannot fall back to the scraper.')
+    }
 
     const scope = resolveLocationScope(location)
     const nicheFilter = resolveNicheFilter(niche)
-    const cities = expandLocation(location)
+
+    // A state or province expands to its ten most populous cities, each queried
+    // separately. One "med spa in California" query returns twenty results for
+    // the whole state; ten city queries return up to sixty each, and the
+    // pagination below tells us when a city is genuinely exhausted.
+    const expanded = await expandLocationSmart(location, config.anthropicApiKey, LLM_CITY_COUNT)
+    const cities = expanded.cities
+
+    // A location with no curated city list runs on generic sub-areas. That is
+    // far better than the single query it used to get, and still worth saying
+    // out loud: it is the difference between a metro someone has mapped and one
+    // nobody has, and it shows up later as a thin run with no obvious cause.
+    if (expanded.source === 'fallback') {
+      ctx.logger.warn('no curated city list and no model answer — using generic sub-areas', {
+        location, queries: cities.length,
+      })
+    } else if (expanded.source === 'llm') {
+      ctx.logger.info('expanded location with the model', { location, cities })
+    }
 
     ctx.logger.info('maps discovery starting', {
-      cities: cities.length, targetCount,
+      cities: cities.length, expansion: expanded.source,
+      curated: hasCuratedCities(location), targetCount,
       scope: `${scope.stateCodes.join('/') || 'any'} in ${scope.countryCodes.join('/') || 'any'} (${scope.source})`,
       nicheFilter: nicheFilter.active ? nicheFilter.matchedKeyword : 'disabled',
     })
 
-    // Maps always goes residential: Google localises by exit IP, so a
-    // datacenter request returns a different result set even when not blocked.
-    const proxies = residentialProxyUrls(config)
+    // ── say so when nothing can name these owners ────────────────────────────
+    //
+    // Raised before the scrape rather than after it, so the operator learns the
+    // ceiling while the run is still cheap to cancel. Only for a single-state
+    // scope: a national run spans covered and uncovered states both, and
+    // flagging it would be noise.
+    //
+    // Reads `payload.batchIndex` rather than the `batchIndex` const below,
+    // which is not declared until the query set — and this belongs before the
+    // scrape, not after it.
+    if ((payload.batchIndex ?? 0) === 0 && scope.stateCodes.length
+        && !scope.stateCodes.some(st => (SUPPORTED_STATES as readonly string[]).includes(st))) {
+      await new PgAlertSink(db, ctx.logger).raise({
+        kind: ALERT_NO_REGISTRY_COVERAGE,
+        severity: 'warning',
+        campaignId,
+        message:
+          `No business registry is available for ${scope.stateCodes.join('/')}. ` +
+          `Owner names for this run can only come from each business's own ` +
+          `website, so expect a materially lower share of leads to be named ` +
+          `than in NY, FL, CO, OR or CT.`,
+        detail: {
+          requested: location,
+          states: scope.stateCodes,
+          supported: [...SUPPORTED_STATES],
+          named_rate_covered_states: { FL: 0.66, NY: 0.48, CO: 0.45 },
+          named_rate_uncovered_states: { CA: 0.15, IL: 0.14, NC: 0.10 },
+        },
+      })
+    }
 
-    // Prove the exit IP before spending a scrape on it. Google localises by exit
-    // IP, so an out-of-country exit returns plausible-looking results for the
-    // wrong place — the failure mode is silent, which is why this is a hard
-    // check and not a log line. First run of the auth-forwarding proxy came out
-    // of Córdoba, Argentina while claiming US targeting.
-    if (!existingJobId) await assertProxyExit(proxies[0], ctx.logger)
+    // No proxy, no exit-IP check. The Places API is keyed rather than
+    // localised by exit IP, so the whole residential path — proxy rotation, the
+    // byte meter, the Córdoba exit that quietly returned the wrong country —
+    // does not apply to discovery any more. `proxy-meter` still fronts the
+    // crawl and SERP stages, which do still scrape.
 
     // ── query set ─────────────────────────────────────────────────────────────
     //
@@ -101,10 +155,14 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     const { rows: doneRows } = await db.query<{ city: string }>(
       `select city from discovery_city_runs
         where campaign_id = $1 and status = 'ok'`, [campaignId])
-    const alreadyDone = new Set(doneRows.map(r => r.city))
+    // Compared on the city name alone, not the label. Labels gained a state
+    // code ("Compton" → "Compton CA"), and a campaign paused before that change
+    // would otherwise fail to recognise its own completed cities and re-buy
+    // every one of them at full residential price.
+    const alreadyDone = new Set(doneRows.map(r => cityLabelName(r.city)))
 
     const slice = cities.slice(batchIndex * perBatch, (batchIndex + 1) * perBatch)
-    const batchCities = slice.filter(c => !alreadyDone.has(c))
+    const batchCities = slice.filter(c => !alreadyDone.has(cityLabelName(c)))
     const moreBatches = (batchIndex + 1) * perBatch < cities.length
 
     if (slice.length !== batchCities.length) {
@@ -135,55 +193,85 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     for (const city of batchCities) {
       for (const variant of variants) queries.push(`${variant} in ${city}`)
     }
-    // maxSeconds is deliberately above our own wait cap: if one of the two has
-    // to give up first it should be us, so the scraper's own result is never
-    // discarded half-written.
-    const jobId = existingJobId ?? await source.startJob(
-      `${campaignId.slice(0, 8)}-maps`, queries, proxies,
-      {
-        depth: mapsDepth(),
-        maxSeconds: Math.round(mapsWaitMs(queries.length) / 1000) + 300,
-        email: mapsEmailEnabled(),
-      },
-    )
-    if (existingJobId) {
-      ctx.logger.info('adopting an already-completed scraper job', { jobId })
+
+    // What this batch is still allowed to find.
+    //
+    // `targetCount` used to be applied per batch — `kept.length >= targetCount`
+    // against this batch's own tally — so a 500-lead run could keep 500 in
+    // batch 0 and another 500 in batch 1. Counting what the campaign already
+    // holds makes the target mean what it says, and gives the depth heuristic
+    // below something real to size itself against.
+    const { rows: [held] } = await db.query<{ n: string }>(
+      `select count(*)::text n from leads where campaign_id = $1`, [campaignId])
+    const alreadyHeld = Number(held?.n ?? 0)
+    const unlimited = isUnlimitedTarget(targetCount)
+    // Infinity, not a big number: it flows through the `kept.length >= remaining`
+    // break below and makes it dead code without a second branch there.
+    const remaining = unlimited ? Infinity : Math.max(0, targetCount - alreadyHeld)
+    // An unlimited run has no per-city share to compute, so depth falls back to
+    // its default rather than being driven by a target that does not exist.
+    const perCityTarget = unlimited
+      ? undefined
+      : Math.ceil(remaining / Math.max(1, batchCities.length))
+    // ── the scrape ────────────────────────────────────────────────────────────
+    //
+    // One query per city per phrasing, each paginated to exhaustion. The
+    // pagination contract is the reason this replaced the scraper: a city that
+    // stops returning `next_page_token` is a city we have actually finished,
+    // and a city that keeps returning one is a city worth a narrower query.
+    // The scraper could report neither, so a thin result and a blocked one
+    // looked identical.
+    const raw: MapsBusiness[] = []
+    let textSearchCalls = 0
+    let detailCalls = 0
+    let placesCostCents = 0
+    let truncatedCities = 0
+    let queryErrors = 0
+
+    for (const query of queries) {
+      if (raw.length >= remaining) break
+      try {
+        const outcome = await source.search(query, {
+          max: unlimited ? undefined : Math.max(0, remaining - raw.length),
+        })
+        raw.push(...outcome.businesses)
+        textSearchCalls += outcome.textSearchCalls
+        detailCalls += outcome.detailCalls
+        placesCostCents += outcome.costCents
+        if (outcome.truncated) truncatedCities++
+
+        ctx.logger.info('city done', {
+          query, found: outcome.businesses.length, pages: outcome.pages,
+          // The operator's signal that this city has more to give than one
+          // query can reach.
+          moreAvailable: outcome.truncated, status: outcome.status,
+        })
+      } catch (err) {
+        // One bad city must not lose the batch. A key or billing problem will
+        // fail every city and surface as a job error below; a single
+        // INVALID_REQUEST is just that city.
+        queryErrors++
+        ctx.logger.warn('city query failed', { query, err: (err as Error).message })
+      }
     }
 
-    // Zero the meter so the bytes we read back belong to this batch alone.
-    // Only when we actually started a scrape — adopting a finished job spends
-    // nothing and must not clear another batch's reading.
-    if (!existingJobId) await resetMeter(ctx.logger)
-
-    // ── how long to wait ──────────────────────────────────────────────────────
-    //
-    // The brief's cap was 20 minutes, chosen against a 30-city Long Island
-    // scrape. A 48-city statewide scrape does not fit: "vehicle wrap shop" /
-    // "New York" was still `working` at the cap and the job dead-lettered on
-    // its final attempt with a perfectly good scrape running underneath it.
-    //
-    // The cap now scales with the number of queries — 30 s each, floored at the
-    // original 20 minutes and ceilinged at 45 — and `MAPS_WAIT_MINUTES`
-    // overrides it outright. gosom is started with `maxSeconds` above this, so
-    // the scraper is never the thing that gives up first.
-    const waitMs = mapsWaitMs(queries.length)
-    ctx.logger.info('waiting for maps job', {
-      jobId, queries: queries.length, waitMinutes: Math.round(waitMs / 60_000),
-    })
-    const wait = await source.waitFor(jobId, waitMs)
-    if (wait.status !== 'ok') {
+    if (queryErrors === queries.length && queries.length > 0) {
       throw new Error(
-        wait.status === 'ok_but_empty'
-          ? `maps job ${jobId} reported ok but /download stayed empty for the full ` +
-            `${Math.round(waitMs / 60_000)} minute cap`
-          : `maps job ${jobId} ended ${wait.status}`)
+        `every Places query failed (${queryErrors}/${queries.length}) — check ` +
+        `GOOGLE_PLACES_API_KEY, that Places API (New) is enabled on its project, ` +
+        `its IP and API restrictions, and the project's billing`)
     }
 
-    // waitFor already downloaded the body to prove it was non-empty; parsing
-    // that rather than re-fetching avoids a second 120 s transfer and removes
-    // the window where the scraper could truncate the file between calls.
-    const raw = wait.body ? parseCsv(wait.body) : await source.results(jobId)
-    ctx.logger.info('maps scrape complete', { returned: raw.length, bytes: wait.bytes })
+    // No proxy bytes and no model tokens: the official API is a plain keyed
+    // request, which is most of why it replaced the residential scrape.
+    await recordSourceCost(db, campaignId, 'google_places', 'maps',
+      textSearchCalls + detailCalls, {}, 0, 0, placesCostCents)
+
+    ctx.logger.info('places discovery complete', {
+      returned: raw.length, queries: queries.length, queryErrors,
+      textSearchCalls, detailCalls, costCents: Math.round(placesCostCents),
+      citiesWithMoreAvailable: truncatedCities,
+    })
 
     // ── filter ────────────────────────────────────────────────────────────────
     const drops: Record<string, number> = {}
@@ -202,24 +290,30 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     const kept: MapsBusiness[] = []
 
     for (const b of raw) {
-      if (kept.length >= targetCount) break
+      if (kept.length >= remaining) break
 
       const dedupeKey = b.placeId || `${normaliseName(b.name)}|${b.phone}`
       if (!dedupeKey.trim()) { drop('no_identity'); continue }
       if (seenPlace.has(dedupeKey) || seenKey.has(dedupeKey)) { drop('duplicate'); continue }
       seenPlace.add(dedupeKey); seenKey.add(dedupeKey)
 
-      const scopeReason = checkInScope(
-        { state: b.state, country: b.country, formattedAddress: b.address }, scope)
+      const scopeReason = checkInScope({
+        state: b.state, country: b.country, formattedAddress: b.address,
+        // Without these the metro radius cannot be applied and a business 340
+        // miles outside the requested metro passes on its state alone.
+        latitude: b.latitude, longitude: b.longitude,
+      }, scope)
       if (scopeReason) { drop(scopeReason); continue }
 
-      // gosom gives one category string where v1 had a types array.
-      const typeReason = checkNicheTypes([b.category], nicheFilter)
+      // The Places API returns the real `types` array, so the filter runs on the
+      // vocabulary it was written against. The scraper gave one free-text
+      // category, which forced a keyword fallback that let gyms and nail bars
+      // through on a substring match; that fallback is kept only for a row that
+      // somehow arrives without types.
+      const types = b.placeTypes?.length ? b.placeTypes : [b.category]
+      const typeReason = checkNicheTypes(types, nicheFilter)
       if (typeReason && nicheFilter.active) {
-        // The category vocabulary differs from Place types, so a mismatch is
-        // only trusted when the category text also fails a keyword check —
-        // otherwise a legitimate "Medical spa" would be dropped for not being
-        // the literal string "spa".
+        if (b.placeTypes?.length) { drop(typeReason); continue }
         const catText = b.category.toLowerCase()
         const keywordHit = [...nicheFilter.allowed].some(t => catText.includes(t.replace(/_/g, ' ')))
           || catText.includes(nicheFilter.matchedKeyword)
@@ -307,6 +401,7 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
          b.emails[0] ?? '',
          JSON.stringify({
            maps_link: b.link,
+           place_types: b.placeTypes ?? [],
            maps_emails: b.emails,
            maps_owner: b.owner || undefined,
            category: b.category,
@@ -324,30 +419,23 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
       } else {
         await db.query(
           `update leads set crawl_done = true, enrich_done = true,
-                            tier = 'rejected', reject_reason = $2 where id = $1`,
+                            tier = 'Ass', reject_reason = $2 where id = $1`,
           [leadRows[0].id, b.website ? 'junk_domain' : 'no_website'])
       }
     }
 
     const dropped = Object.values(drops).reduce((a, b) => a + b, 0)
 
-    // ── residential bytes ─────────────────────────────────────────────────────
+    // ── per-city bookkeeping ──────────────────────────────────────────────────
     //
-    // The one stage that could not report its own proxy usage now can. Read
-    // before anything else touches the meter, and attributed through the same
-    // add_source_cost path every other stage uses so "MB per business" is one
-    // query rather than a special case.
-    const meter = existingJobId ? null : await readMeter(ctx.logger)
-    if (meter) {
-      await recordSourceCost(db, campaignId, 'google_maps', 'maps',
-        inserted, { decodo_residential: meter.totalBytes }, 0, 0, 0)
-      await db.query(`select add_residential_bytes($1, $2)`,
-        [campaignId, meter.totalBytes])
-    }
-
-    // Cities are recorded whatever the yield: an `empty` city is still a city
-    // we have paid to ask about, and re-asking would cost the same again.
+    // Restored unchanged from the scraper path, and it matters more now, not
+    // less: `discovery_city_runs` is what stops a resumed campaign re-buying
+    // cities it has already paid Google for. A batch total cannot say which
+    // city produced nothing, and the run that motivated this had searched
+    // Compton, Inglewood and eight more and produced results in none of them.
+    const byCity = attributeToCities(raw, kept, batchCities)
     for (const city of batchCities) {
+      const tally = byCity.get(city) ?? { returned: 0, kept: 0 }
       await db.query(
         `insert into discovery_city_runs
            (campaign_id, city, queries, status, rows_returned, kept, batch_index)
@@ -356,8 +444,14 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
            set status = excluded.status, rows_returned = excluded.rows_returned,
                kept = excluded.kept, ran_at = now()`,
         [campaignId, city, variants.map(v => `${v} in ${city}`),
-         raw.length ? 'ok' : 'empty', raw.length, inserted, batchIndex])
+         tally.returned ? 'ok' : 'empty', tally.returned, tally.kept, batchIndex])
     }
+    const unattributed = raw.length - [...byCity.values()].reduce((a, t) => a + t.returned, 0)
+
+    // Discovery's spend is per-request now rather than per-byte, and it was
+    // already recorded against `google_places` above. The residential budget
+    // that used to bound an unlimited run no longer applies to this stage.
+    const overBudget = false
 
     // Campaign totals, not batch totals — step1_done accumulates across batches.
     const { rows: [totals] } = await db.query<{ total: string }>(
@@ -367,13 +461,23 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     ctx.cost.detail = {
       batchIndex, cities: batchCities.length, queries: queries.length,
       returned: raw.length, kept: inserted, dropped, drops,
-      campaignTotal, bytes: wait.bytes,
-      depth: mapsDepth(),
-      residential_mb: meter ? Number((meter.totalBytes / 1e6).toFixed(3)) : null,
-      mb_per_business: meter && inserted
-        ? Number((meter.totalBytes / 1e6 / inserted).toFixed(3)) : null,
-      meter_blocked: meter?.blocked ?? null,
-      meter_top_hosts: meter?.topHosts?.slice(0, 5) ?? null,
+      campaignTotal,
+      textSearchCalls, detailCalls, placesCostCents: Math.round(placesCostCents),
+      // Cities where Google still had more than Text Search would hand over.
+      // The signal to run a narrower niche phrasing rather than assume the city
+      // is exhausted.
+      citiesWithMoreAvailable: truncatedCities,
+      queryErrors,
+      // Rows whose city is not one this batch searched. A high share means the
+      // scraper is not honouring the query's location — the LA run put 10 of
+      // its 12 leads in cities it had never asked about — and that is invisible
+      // in the totals, which look like an ordinary thin scrape.
+      unattributed,
+      unlimited,
+      remaining: unlimited ? null : remaining,
+      perCityTarget: perCityTarget ?? null,
+      overBudget,
+      cents_per_business: inserted ? Number((placesCostCents / inserted).toFixed(2)) : null,
     }
     ctx.logger.info('maps discovery batch complete', ctx.cost.detail)
 
@@ -390,17 +494,20 @@ export function makeMapsDiscoverTask(deps: TaskDeps): Task {
     // Sequential: the next batch is only queued once this one is written. Two
     // concurrent 36-query scrapes would recreate exactly the overload the batch
     // size exists to avoid.
-    if (moreBatches && campaignTotal < targetCount) {
+    const wantsMore = unlimited ? !overBudget : campaignTotal < targetCount
+    if (moreBatches && wantsMore) {
       await ctx.helpers.addJob('maps:discover',
         { ...payload, batchIndex: batchIndex + 1 },
         { jobKey: jobKey(`maps:discover:${batchIndex + 1}`, campaignId), maxAttempts: 2 })
       ctx.logger.info('queued next discovery batch', {
-        next: batchIndex + 1, campaignTotal, targetCount,
+        next: batchIndex + 1, campaignTotal, targetCount: unlimited ? 'unlimited' : targetCount,
       })
     } else {
       ctx.logger.info('discovery finished', {
-        reason: campaignTotal >= targetCount ? 'target reached' : 'cities exhausted',
-        campaignTotal, targetCount,
+        reason: !moreBatches ? 'cities exhausted'
+          : overBudget ? 'residential budget spent'
+          : 'target reached',
+        campaignTotal, targetCount: unlimited ? 'unlimited' : targetCount,
       })
     }
 
@@ -421,6 +528,51 @@ async function finishDiscovery(
 ): Promise<void> {
   await ctx.helpers.addJob('campaign:reconcile', { campaignId },
     { jobKey: jobKey('campaign:reconcile', campaignId), runAt: new Date(Date.now() + 60_000) })
+}
+
+/**
+ * The city part of a query label — "Santa Monica CA" → "santa monica".
+ *
+ * Labels carry a state code so the query is unambiguous; the business rows
+ * gosom returns never do.
+ */
+export function cityLabelName(label: string): string {
+  return label.replace(/\s+[A-Z]{2}$/, '').trim().toLowerCase()
+}
+
+export interface CityTally { returned: number; kept: number }
+
+/**
+ * Split a batch's results across the cities that were searched.
+ *
+ * gosom's CSV does not say which query produced a row, so attribution is by
+ * the business's own city. That is imperfect in one direction and useful
+ * because of it: a neighbourhood query ("Sherman Oaks CA") whose results
+ * Google labels "Los Angeles" lands in neither bucket, and the leftover is
+ * reported as `unattributed`. A batch where most rows are unattributed is a
+ * batch whose results came from somewhere other than where it searched —
+ * exactly the failure that produced Stockton leads for a Los Angeles run, and
+ * exactly what a per-batch total cannot show.
+ */
+export function attributeToCities(
+  raw: MapsBusiness[], kept: MapsBusiness[], batchCities: string[],
+): Map<string, CityTally> {
+  const byName = new Map<string, string>()
+  const tallies = new Map<string, CityTally>()
+  for (const label of batchCities) {
+    byName.set(cityLabelName(label), label)
+    tallies.set(label, { returned: 0, kept: 0 })
+  }
+
+  const keptSet = new Set<MapsBusiness>(kept)
+  for (const b of raw) {
+    const label = byName.get((b.city ?? '').trim().toLowerCase())
+    if (!label) continue
+    const tally = tallies.get(label)!
+    tally.returned++
+    if (keptSet.has(b)) tally.kept++
+  }
+  return tallies
 }
 
 /**
@@ -568,10 +720,37 @@ async function fetchThroughProxy(
  * discarded. Residential bytes scale with depth almost linearly, so this is
  * the largest single lever on cost after blocking.
  */
-export function mapsDepth(env: NodeJS.ProcessEnv = process.env): number {
+export function mapsDepth(
+  env: NodeJS.ProcessEnv = process.env, perCityTarget?: number,
+): number {
   const n = Number(env.MAPS_DEPTH ?? '')
-  return Number.isFinite(n) && n > 0 ? n : 5
+  if (Number.isFinite(n) && n > 0) return n
+
+  // gosom's `depth` is how many result pages it scrolls per query, and a page
+  // is roughly 20 businesses.
+  //
+  // Depth is **not** the yield bottleneck, and the fleet's own numbers say so:
+  // the national car-wrap batches ran at depth 10 and averaged 2.3–6.4 rows a
+  // query, while the Long Island runs at depth 5 averaged 4.5–8.6. Doubling it
+  // bought nothing, because these scrapes return far less than depth already
+  // allows — the constraint is how many businesses Google will surface for the
+  // query, not how far we scroll.
+  //
+  // So this scales rather than raises: a run whose per-city share genuinely
+  // exceeds what five pages hold gets the pages it needs, and every ordinary
+  // run keeps the depth it has always had. Raising the floor on the strength of
+  // a hypothesis the data contradicts would just spend residential bytes.
+  if (!perCityTarget || !Number.isFinite(perCityTarget)) return MAPS_DEPTH_DEFAULT
+  const pages = Math.ceil(perCityTarget / MAPS_ROWS_PER_PAGE)
+  return Math.min(MAPS_DEPTH_MAX, Math.max(MAPS_DEPTH_DEFAULT, pages))
 }
+
+/** Depth when nothing better is known — the historical default. */
+export const MAPS_DEPTH_DEFAULT = 5
+/** Past this the scrape costs more in bytes and stall risk than it returns. */
+export const MAPS_DEPTH_MAX = 20
+/** Businesses gosom returns per page of scroll, measured. */
+export const MAPS_ROWS_PER_PAGE = 20
 
 interface MeterReading {
   totalBytes: number

@@ -151,8 +151,14 @@ export function addressQuery(domain: string): string {
   return `"@${domain}"`
 }
 
-/** Pull addresses out of SERP titles and snippets. */
-const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g
+/**
+ * Pull addresses out of SERP titles and snippets.
+ *
+ * Bounded for the same reason as `EMAIL_RE` in sources/crawl.ts: unbounded `+`
+ * is quadratic on a long run with no `@`, which stalled the crawl worker for 20
+ * minutes on one page. Snippets are short today; the input is not ours.
+ */
+const EMAIL_RE = /[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,24}/g
 
 export function addressesFromText(text: string, domain: string): string[] {
   const out = new Set<string>()

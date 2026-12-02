@@ -35,6 +35,15 @@ export interface MapsBusiness {
   /** Owner string when Google exposes one. Unverified. */
   owner: string
   link: string
+  /**
+   * Google Place types, when the source provides them.
+   *
+   * Optional because the gosom scraper never did — it returned one free-text
+   * category, which is why the niche filter had to fall back to keyword
+   * matching. The Places API returns the real list, so a source that fills this
+   * in lets the filter be strict again.
+   */
+  placeTypes?: string[]
 }
 
 interface JobStatus {

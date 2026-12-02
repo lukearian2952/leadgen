@@ -140,7 +140,7 @@ const costs = await per(async id => {
 })
 
 add('total cost', costs.map(c => `${Number(c.cents).toFixed(1)}¢`))
-add('  of which Verifalia', costs.map(c => `${Number(c.verify_cents).toFixed(1)}¢`))
+add('  of which verification', costs.map(c => `${Number(c.verify_cents).toFixed(1)}¢`))
 add('COST PER BUSINESS', costs.map((c, i) =>
   funnels[i].total ? `$${(Number(c.cents) / 100 / funnels[i].total).toFixed(4)}` : '—'))
 add('failed jobs', costs.map(c => String(c.failed)))

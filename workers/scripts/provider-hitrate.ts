@@ -17,7 +17,7 @@
 //   1. Does the provider return an address for this person at this domain?
 //      (one provider request, no verification)
 //   2. Of the addresses it returns, how many are actually deliverable?
-//      (one Verifalia check each — only for hits)
+//      (one paid verifier check each — only for hits)
 //
 // At a 30% hit rate that is 189 provider requests and ~57 verifications rather
 // than 1,083.
@@ -32,7 +32,7 @@
 
 import { appPool } from './_db.js'
 import { makeMailboxProvider } from '../src/sources/mailbox-provider.js'
-import { VerifaliaProvider } from '../src/verify/verifalia.js'
+import { ApifyVerifierProvider } from '../src/verify/apify-verifier.js'
 
 const doVerify = process.argv.includes('--verify')
 const limitAt = process.argv.indexOf('--limit')
@@ -126,11 +126,9 @@ async function main(): Promise<void> {
 
   // ── verification ──────────────────────────────────────────────────────────
   // Our verdict, not the provider's. The gate has not moved.
-  console.log(`\nverifying ${hits.length} addresses through Verifalia…`)
-  const verifalia = new VerifaliaProvider(
-    process.env.VERIFALIA_USERNAME ?? '', process.env.VERIFALIA_PASSWORD ?? '',
-    logger, 120_000)
-  const results = await verifalia.verify(hits.map(h => h.email))
+  console.log(`\nverifying ${hits.length} addresses through the Apify verifier…`)
+  const verifier = new ApifyVerifierProvider(process.env.APIFY_API_KEY ?? '', logger)
+  const results = await verifier.verify(hits.map(h => h.email))
   const byEmail = new Map(results.map(r => [r.email.toLowerCase(), r]))
 
   let deliverable = 0, catchAll = 0, bad = 0

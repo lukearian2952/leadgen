@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { HybridVerifier, MemoryBudgetLedger, agreementRate } from '../src/verify/hybrid.js'
-import { VERIFALIA_COST_CENTS } from '../src/verify/verifalia.js'
+import { APIFY_VERIFY_COST_CENTS } from '../src/verify/apify-verifier.js'
 import type { VerifierProvider, VerifyResult, VerifyStatus } from '../src/verify/types.js'
 import { Logger } from '../src/logger.js'
 
@@ -10,7 +10,7 @@ function result(email: string, status: VerifyStatus, provider: string, extra: Pa
   return {
     email, status, provider,
     is_catch_all: false, is_disposable: false, is_role: false,
-    latency_ms: 1, cost_cents: provider === 'verifalia' ? VERIFALIA_COST_CENTS : 0,
+    latency_ms: 1, cost_cents: provider === 'apify-verifier' ? APIFY_VERIFY_COST_CENTS : 0,
     ...extra,
   }
 }
@@ -38,7 +38,7 @@ describe('hybrid routing', () => {
       'a@x.com': 'safe',
       'b@x.com': 'invalid',
     })
-    const fallback = stubProvider('verifalia', {})
+    const fallback = stubProvider('apify-verifier', {})
 
     const hybrid = new HybridVerifier(primary, fallback, new MemoryBudgetLedger(), 500, silent)
     const outcome = await hybrid.verify('c1', [
@@ -47,7 +47,7 @@ describe('hybrid routing', () => {
     ])
 
     expect(fallback.calls).toEqual([])
-    expect(outcome.stats.verifaliaChecks).toBe(0)
+    expect(outcome.stats.paidChecks).toBe(0)
     expect(outcome.stats.spendCents).toBe(0)
     expect(outcome.results.map(r => r.status)).toEqual(['safe', 'invalid'])
   })
@@ -59,7 +59,7 @@ describe('hybrid routing', () => {
       'weak@x.com': 'risky',
       'trusted2@x.com': 'unknown',
     })
-    const fallback = stubProvider('verifalia', { 'trusted@x.com': 'safe', 'trusted2@x.com': 'invalid' })
+    const fallback = stubProvider('apify-verifier', { 'trusted@x.com': 'safe', 'trusted2@x.com': 'invalid' })
 
     const hybrid = new HybridVerifier(primary, fallback, new MemoryBudgetLedger(), 500, silent)
     const outcome = await hybrid.verify('c1', [
@@ -82,19 +82,19 @@ describe('hybrid routing', () => {
 
   it('records both providers on a merged result', async () => {
     const primary = stubProvider('verify-svc', { 'a@x.com': 'unknown' })
-    const fallback = stubProvider('verifalia', { 'a@x.com': 'safe' })
+    const fallback = stubProvider('apify-verifier', { 'a@x.com': 'safe' })
 
     const hybrid = new HybridVerifier(primary, fallback, new MemoryBudgetLedger(), 500, silent)
     const outcome = await hybrid.verify('c1', [{ email: 'a@x.com', highTrustName: true }])
 
-    expect(outcome.results[0].provider).toBe('verify-svc+verifalia')
+    expect(outcome.results[0].provider).toBe('verify-svc+apify-verifier')
     expect(outcome.stats.bothRan).toBe(1)
     expect(outcome.stats.agreed).toBe(0)
   })
 
   it('counts agreement when both providers reach the same verdict', async () => {
     const primary = stubProvider('verify-svc', { 'a@x.com': 'risky', 'b@x.com': 'risky' })
-    const fallback = stubProvider('verifalia', { 'a@x.com': 'risky', 'b@x.com': 'safe' })
+    const fallback = stubProvider('apify-verifier', { 'a@x.com': 'risky', 'b@x.com': 'safe' })
 
     const hybrid = new HybridVerifier(primary, fallback, new MemoryBudgetLedger(), 500, silent)
     const outcome = await hybrid.verify('c1', [
@@ -111,7 +111,7 @@ describe('hybrid routing', () => {
 describe('hybrid budget cap', () => {
   it('stops escalating once the campaign cap is spent, keeping primary verdicts', async () => {
     const primary = stubProvider('verify-svc', { 'a@x.com': 'risky', 'b@x.com': 'risky' })
-    const fallback = stubProvider('verifalia', { 'a@x.com': 'safe', 'b@x.com': 'safe' })
+    const fallback = stubProvider('apify-verifier', { 'a@x.com': 'safe', 'b@x.com': 'safe' })
 
     const ledger = new MemoryBudgetLedger()
     await ledger.record('c1', 500) // cap already consumed
@@ -132,20 +132,20 @@ describe('hybrid budget cap', () => {
     const emails = ['a@x.com', 'b@x.com', 'c@x.com', 'd@x.com']
     const primary = stubProvider('verify-svc',
       Object.fromEntries(emails.map(e => [e, 'risky' as VerifyStatus])))
-    const fallback = stubProvider('verifalia',
+    const fallback = stubProvider('apify-verifier',
       Object.fromEntries(emails.map(e => [e, 'safe' as VerifyStatus])))
 
     const ledger = new MemoryBudgetLedger()
     // Room for exactly two checks.
-    const cap = VERIFALIA_COST_CENTS * 2
+    const cap = APIFY_VERIFY_COST_CENTS * 2
     const hybrid = new HybridVerifier(primary, fallback, ledger, cap, silent)
 
     const outcome = await hybrid.verify('c1', emails.map(email => ({ email, highTrustName: true })))
 
     expect(fallback.calls[0]).toHaveLength(2)
-    expect(outcome.stats.verifaliaChecks).toBe(2)
+    expect(outcome.stats.paidChecks).toBe(2)
     expect(outcome.stats.budgetExhausted).toBe(true)
-    expect(await ledger.spentCents('c1')).toBeCloseTo(VERIFALIA_COST_CENTS * 2, 6)
+    expect(await ledger.spentCents('c1')).toBeCloseTo(APIFY_VERIFY_COST_CENTS * 2, 6)
   })
 
   it('prioritises risky over unknown when budget is scarce', async () => {
@@ -153,10 +153,10 @@ describe('hybrid budget cap', () => {
       'unknown@x.com': 'unknown',
       'risky@x.com': 'risky',
     })
-    const fallback = stubProvider('verifalia', { 'risky@x.com': 'safe' })
+    const fallback = stubProvider('apify-verifier', { 'risky@x.com': 'safe' })
 
     const hybrid = new HybridVerifier(
-      primary, fallback, new MemoryBudgetLedger(), VERIFALIA_COST_CENTS, silent,
+      primary, fallback, new MemoryBudgetLedger(), APIFY_VERIFY_COST_CENTS, silent,
     )
     await hybrid.verify('c1', [
       { email: 'unknown@x.com', highTrustName: true },
@@ -168,7 +168,7 @@ describe('hybrid budget cap', () => {
 
   it('keeps primary verdicts when the fallback is unavailable', async () => {
     const primary = stubProvider('verify-svc', { 'a@x.com': 'risky' })
-    const fallback = stubProvider('verifalia', { 'a@x.com': 'safe' }, /* available */ false)
+    const fallback = stubProvider('apify-verifier', { 'a@x.com': 'safe' }, /* available */ false)
 
     const hybrid = new HybridVerifier(primary, fallback, new MemoryBudgetLedger(), 500, silent)
     const outcome = await hybrid.verify('c1', [{ email: 'a@x.com', highTrustName: true }])
