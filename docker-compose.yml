@@ -131,7 +131,10 @@ services:
     mem_limit: 256m
     memswap_limit: 256m
     environment:
-      DATABASE_URL: ${DATABASE_URL_DIRECT}
+      # Host networking cannot resolve the Docker-network alias the other workers
+      # use for the self-hosted database (leadgen-supabase-db), so it gets its own
+      # URL (the database's loopback port). Unset = the shared direct URL.
+      DATABASE_URL: ${VERIFY_DATABASE_URL:-${DATABASE_URL_DIRECT}}
       VERIFY_IPS: ${VERIFY_IPS}
       VERIFY_HELO_DOMAIN: ${VERIFY_HELO_DOMAIN}
       VERIFY_FROM_EMAIL: ${VERIFY_FROM_EMAIL}
@@ -349,6 +352,9 @@ services:
       DB_USER: ${SUPABASE_DB_USER}
       DB_PASSWORD: ${SUPABASE_DB_PASSWORD}
       DB_NAME: ${SUPABASE_DB_NAME:-postgres}
+      # The image listens on 5432 unless told otherwise; DATABASE_URL and the port
+      # mapping below use 6432.
+      LISTEN_PORT: 6432
       POOL_MODE: transaction
       MAX_CLIENT_CONN: 200
       DEFAULT_POOL_SIZE: 20
